@@ -39,7 +39,7 @@
 //   12    : CTA initialization, then output scale ready for overlapped final PV (512 threads)
 //   13    : WG0 <-> WG1 180-deg anti-phase lock & steady-state sP[s] fence (512 threads)
 
-#include <hggc.h>
+#include <cuda.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -70,8 +70,8 @@
 #if defined(TORCH_CHECK)
 #define FLASH_MLA_WIPC_HGGC_CHECK(expr)                                             \
     do {                                                                            \
-        const hggcError_t err_ = (expr);                                            \
-        TORCH_CHECK(err_ == hggcSuccess, "HGGC error: ", hggcGetErrorString(err_)); \
+        const cudaError_t err_ = (expr);                                            \
+        TORCH_CHECK(err_ == cudaSuccess, "HGGC error: ", cudaGetErrorString(err_)); \
     } while (0)
 #else
 #define FLASH_MLA_WIPC_HGGC_CHECK(expr) CHECK_CUDA(expr)
@@ -256,14 +256,14 @@ inline bool wipc_scale_valid(float sm_scale_log2) {
 
 template <auto KernelFn>
 inline void launch_wipc_kernel(
-    int grid, int block, size_t smem_bytes, int device, hggcStream_t stream, const WipcParams& wp)
+    int grid, int block, size_t smem_bytes, int device, cudaStream_t stream, const WipcParams& wp)
 {
     static std::atomic<uint64_t> configured_mask{0};
     auto fn = KernelFn;
     if (device >= 0 && device < 64) {
         const uint64_t bit = uint64_t(1) << device;
         if ((configured_mask.load(std::memory_order_acquire) & bit) == 0) {
-            FLASH_MLA_WIPC_HGGC_CHECK(hggcFuncSetAttribute(fn, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+            FLASH_MLA_WIPC_HGGC_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
             configured_mask.fetch_or(bit, std::memory_order_release);
         }
     } else if (device >= 64) {
@@ -271,10 +271,10 @@ inline void launch_wipc_kernel(
         static std::unordered_set<int> configured_devices;
         std::lock_guard<std::mutex> lock(attr_mutex);
         if (configured_devices.insert(device).second) {
-            FLASH_MLA_WIPC_HGGC_CHECK(hggcFuncSetAttribute(fn, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+            FLASH_MLA_WIPC_HGGC_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
         }
     } else {
-        FLASH_MLA_WIPC_HGGC_CHECK(hggcFuncSetAttribute(fn, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+        FLASH_MLA_WIPC_HGGC_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
     }
     fn<<<dim3(grid, 1, 1), block, smem_bytes, stream>>>(wp);
     CHECK_CUDA_KERNEL_LAUNCH();
@@ -823,7 +823,7 @@ __forceinline__ __device__ void wg0_apply_q_rope_inplace(
             if constexpr (SAVE_T7_SQR) {
                 t7_sqr = fmaf(x0, x0, fmaf(x1, x1, t7_sqr));
             }
-            const __ppu_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({x0 * c_arr[kk][p] - x1 * s_arr[kk][p],
+            const __nv_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({x0 * c_arr[kk][p] - x1 * s_arr[kk][p],
                                                               x0 * s_arr[kk][p] + x1 * c_arr[kk][p]});
             reinterpret_cast<uint32_t*>(packed)[p] = *reinterpret_cast<const uint32_t*>(&bf);
         }
@@ -1077,8 +1077,8 @@ __forceinline__ __device__ void wg0_online_softmax_lazy8_fast(
             const float p01 = exp2f(fmaf(rP(i0 + 1), eff_sc0, -eff_m0));
             const float p10 = exp2f(fmaf(rP(i1),     eff_sc1, -eff_m1));
             const float p11 = exp2f(fmaf(rP(i1 + 1), eff_sc1, -eff_m1));
-            const __ppu_bfloat162 bf0 = FLASH_MLA_FLOAT22BF162_RN({p00, p01});
-            const __ppu_bfloat162 bf1 = FLASH_MLA_FLOAT22BF162_RN({p10, p11});
+            const __nv_bfloat162 bf0 = FLASH_MLA_FLOAT22BF162_RN({p00, p01});
+            const __nv_bfloat162 bf1 = FLASH_MLA_FLOAT22BF162_RN({p10, p11});
             rPb_u32(i0 >> 1) = *reinterpret_cast<const uint32_t*>(&bf0);
             rPb_u32(i1 >> 1) = *reinterpret_cast<const uint32_t*>(&bf1);
             if (cg == 0) { sum0 = p00 + p01; sum1 = p10 + p11; }
@@ -1602,7 +1602,7 @@ __forceinline__ __device__ void wg1_store_bf16_half(
             constexpr int t = decltype(pair)::value;
             constexpr int n = (t >> 2) * 8 + (t & 1) * 4 + (t & 2);
             const float2 p = __fmul2_rn(float2{rc(m, n), rc(m, n + 1)}, float2{sf, sf});
-            *reinterpret_cast<__ppu_bfloat162*>(dst + (t >> 1) * 64 + (t & 1) * 8) =
+            *reinterpret_cast<__nv_bfloat162*>(dst + (t >> 1) * 64 + (t & 1) * 8) =
                 FLASH_MLA_FLOAT22BF162_RN({(p.x == p.x) ? p.x : 0.0f, (p.y == p.y) ? p.y : 0.0f});
         });
     });
@@ -1770,7 +1770,7 @@ __forceinline__ __device__ void wg1_epilogue_half(
                 #pragma unroll
                 for (int i = 0; i < 8; i += 2) {
                     const float2 p = __fmul2_rn(float2{cur[k * 8 + i], cur[k * 8 + i + 1]}, float2{sf, sf});
-                    const __ppu_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({
+                    const __nv_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({
                         (p.x == p.x) ? p.x : 0.0f,
                         (p.y == p.y) ? p.y : 0.0f});
                     packed[i >> 1] = *reinterpret_cast<const uint32_t*>(&bf);
@@ -1831,7 +1831,7 @@ __forceinline__ __device__ void wg1_epilogue_half(
                 #pragma unroll
                 for (int i = 0; i < 8; i += 2) {
                     const float2 p = __fmul2_rn(float2{cur[t * 8 + i], cur[t * 8 + i + 1]}, float2{sf, sf});
-                    const __ppu_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({
+                    const __nv_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({
                         (p.x == p.x) ? p.x : 0.0f,
                         (p.y == p.y) ? p.y : 0.0f});
                     packed[i >> 1] = *reinterpret_cast<const uint32_t*>(&bf);
@@ -2928,7 +2928,7 @@ __forceinline__ __device__ void pack_and_store_bf16_tile32(
 {
     auto pack2 = [&](float u, float v) -> uint32_t {
         const float2 p = __fmul2_rn(float2{u, v}, float2{f, f});
-        const __ppu_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({
+        const __nv_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({
             (p.x == p.x) ? p.x : 0.0f,
             (p.y == p.y) ? p.y : 0.0f});
         return *reinterpret_cast<const uint32_t*>(&bf);
@@ -3017,7 +3017,7 @@ __forceinline__ __device__ void apply_q_rope_smem(Smem& smem, int tid) {
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const float x0 = float(el[p * 2]), x1 = float(el[p * 2 + 1]);
-            const __ppu_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({x0 * ca[p] - x1 * sa[p], x0 * sa[p] + x1 * ca[p]});
+            const __nv_bfloat162 bf = FLASH_MLA_FLOAT22BF162_RN({x0 * ca[p] - x1 * sa[p], x0 * sa[p] + x1 * ca[p]});
             out_u32[p] = *reinterpret_cast<const uint32_t*>(&bf);
         }
         *ptr = *reinterpret_cast<const uint4*>(out_u32);
@@ -3150,8 +3150,8 @@ __forceinline__ __device__ void smallq_exp_store_bank(
     const float p03 = exp2f(__fsub_rn(__fmul_rn(rS[5], sc0_l2), m0_sub));
     const float p12 = exp2f(__fsub_rn(__fmul_rn(rS[6], sc1_l2), m1_sub));
     const float p13 = exp2f(__fsub_rn(__fmul_rn(rS[7], sc1_l2), m1_sub));
-    const __ppu_bfloat162 b0a = FLASH_MLA_FLOAT22BF162_RN({p00, p01}), b0b = FLASH_MLA_FLOAT22BF162_RN({p02, p03});
-    const __ppu_bfloat162 b1a = FLASH_MLA_FLOAT22BF162_RN({p10, p11}), b1b = FLASH_MLA_FLOAT22BF162_RN({p12, p13});
+    const __nv_bfloat162 b0a = FLASH_MLA_FLOAT22BF162_RN({p00, p01}), b0b = FLASH_MLA_FLOAT22BF162_RN({p02, p03});
+    const __nv_bfloat162 b1a = FLASH_MLA_FLOAT22BF162_RN({p10, p11}), b1b = FLASH_MLA_FLOAT22BF162_RN({p12, p13});
     *reinterpret_cast<uint32_t*>(smem.sP[p_bank] + swz64_off<BLOCK_M>(row0, colA)) = *reinterpret_cast<const uint32_t*>(&b0a);
     *reinterpret_cast<uint32_t*>(smem.sP[p_bank] + swz64_off<BLOCK_M>(row0, colB)) = *reinterpret_cast<const uint32_t*>(&b0b);
     *reinterpret_cast<uint32_t*>(smem.sP[p_bank] + swz64_off<BLOCK_M>(row1, colA)) = *reinterpret_cast<const uint32_t*>(&b1a);
@@ -3685,8 +3685,8 @@ __forceinline__ __device__ void smallq_prefill_body(const WipcParams& params) {
             const float p1 = exp2f(__fsub_rn(__fmul_rn(s1, sc_l2), m_sub));
             const float p2 = exp2f(__fsub_rn(__fmul_rn(s2, sc_l2), m_sub));
             const float p3 = exp2f(__fsub_rn(__fmul_rn(s3, sc_l2), m_sub));
-            const __ppu_bfloat162 ba = FLASH_MLA_FLOAT22BF162_RN({p0, p1});
-            const __ppu_bfloat162 bb = FLASH_MLA_FLOAT22BF162_RN({p2, p3});
+            const __nv_bfloat162 ba = FLASH_MLA_FLOAT22BF162_RN({p0, p1});
+            const __nv_bfloat162 bb = FLASH_MLA_FLOAT22BF162_RN({p2, p3});
             *reinterpret_cast<uint32_t*>(smem.sP[kv_bank] + swz64_off<16>(my_row, colA)) = *reinterpret_cast<const uint32_t*>(&ba);
             *reinterpret_cast<uint32_t*>(smem.sP[kv_bank] + swz64_off<16>(my_row, colB)) = *reinterpret_cast<const uint32_t*>(&bb);
             sum_row = warp_reduce_sum4((p0 + p1) + (p2 + p3));
@@ -4795,7 +4795,7 @@ fused_norm_rope_attn_rope_cast_prefill_wipc_kernel(
 
 // Keep both offset-width instances in wg_bf16_sm89.cu, shared with ordinary prefill.
 template<int Heads>
-void launch_d512_wipc(int grid, int device, hggcStream_t stream, const WipcParams& wp, bool kv_i64);
+void launch_d512_wipc(int grid, int device, cudaStream_t stream, const WipcParams& wp, bool kv_i64);
 
 template <int HeadDim, bool EnableNorm, OutputFormat OutFmt, bool PerTokenScale, int Heads>
 inline void launch_fused_prefill_wipc(const FusedParams& p) {

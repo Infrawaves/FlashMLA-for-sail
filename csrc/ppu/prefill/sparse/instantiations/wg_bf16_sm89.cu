@@ -7,7 +7,7 @@ template void run_flash_sparse_prefill_fwd_wg<cutlass::bfloat16_t, 89, 512>(Spar
 namespace flashmla::sparse_prefill::wipc {
 
 template<int Heads>
-void launch_d512_wipc(int grid, int device, hggcStream_t stream, const WipcParams& wp, bool kv_i64) {
+void launch_d512_wipc(int grid, int device, cudaStream_t stream, const WipcParams& wp, bool kv_i64) {
     using Plan = WipcSmemPlan<512, true, false, true, Heads>;
     static_assert(sizeof(Plan) >= sizeof(WipcSmemPlan<512, false, false, false, Heads>));
     static_assert(sizeof(Plan) >= sizeof(WipcSmemPlan<512, true, false, false, Heads>));
@@ -28,8 +28,8 @@ void launch_d512_wipc(int grid, int device, hggcStream_t stream, const WipcParam
     }
 }
 
-template void launch_d512_wipc<64>(int, int, hggcStream_t, const WipcParams&, bool);
-template void launch_d512_wipc<128>(int, int, hggcStream_t, const WipcParams&, bool);
+template void launch_d512_wipc<64>(int, int, cudaStream_t, const WipcParams&, bool);
+template void launch_d512_wipc<128>(int, int, cudaStream_t, const WipcParams&, bool);
 
 template<int HEAD_DIM, int H_Q_STATIC, bool KV_I64 = false>
 void launch_wipc_sparse(const SparsePrefillParams& params) {

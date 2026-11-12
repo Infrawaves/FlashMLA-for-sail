@@ -14,9 +14,9 @@
 
 template<typename T, bool IsFP8, int Headdim, int Headdim_V,
          bool IsV41FP8, bool IsExtraFP4 = false>
-void run_sparse_decode_fwd_dispatch(Flash_fwd_params &params, hggcStream_t stream);
-void get_mla_metadata_func(Mla_metadata_params &params, hggcStream_t stream);
-void run_flash_sparse_decode_wg_kernel_v32_fp8(Flash_fwd_params &params, hggcStream_t stream);
+void run_sparse_decode_fwd_dispatch(Flash_fwd_params &params, cudaStream_t stream);
+void get_mla_metadata_func(Mla_metadata_params &params, cudaStream_t stream);
+void run_flash_sparse_decode_wg_kernel_v32_fp8(Flash_fwd_params &params, cudaStream_t stream);
 
 static bool use_v32_packed_wg(const Flash_fwd_params &p, bool is_m890) {
     constexpr int64_t max_int = std::numeric_limits<int>::max();
@@ -62,7 +62,7 @@ static bool use_v32_packed_wg(const Flash_fwd_params &p, bool is_m890) {
 }
 
 namespace flashmla::dsa::v41 {
-void run_h8_fp8_fp4_direct(Flash_fwd_params &, hggcStream_t);
+void run_h8_fp8_fp4_direct(Flash_fwd_params &, cudaStream_t);
 }
 
 static int v41_h8_direct_parts(const Flash_fwd_params &p) {
@@ -97,9 +97,9 @@ static int v41_h8_direct_parts(const Flash_fwd_params &p) {
 
 namespace flashmla::dsa::hs64 {
 bool supports_v41_packed_flat_mtp(const Flash_fwd_params &, int extra_bytes);
-bool try_v41_fp8_head_split(const Flash_fwd_params &, hggcStream_t);
-void run_v41_packed_page_decode(Flash_fwd_params &, hggcStream_t, bool sm80);
-void run_legacy_int8_decode(Flash_fwd_params &, hggcStream_t);
+bool try_v41_fp8_head_split(const Flash_fwd_params &, cudaStream_t);
+void run_v41_packed_page_decode(Flash_fwd_params &, cudaStream_t, bool sm80);
+void run_legacy_int8_decode(Flash_fwd_params &, cudaStream_t);
 }
 
 static bool use_sm80_legacy_int8_hs64(const Flash_fwd_params &p) {
@@ -531,17 +531,17 @@ sparse_attn_decode_interface(
     // export PPU_LIB_SHOW_PARAMS=1
     ppu::fmha::FmhaProfParam fmha_prof_params;
     if (ppu::fmha::ProfilingInterface::Instance().get_op_info()) {
-        hggcStreamCaptureStatus captureStatus;
-        hggcStreamIsCapturing(stream, &captureStatus);
+        cudaStreamCaptureStatus captureStatus;
+        cudaStreamIsCapturing(stream, &captureStatus);
 
         std::string topk_len_str = "";
         std::string extra_topk_len_str = "";
-        if (captureStatus != hggcStreamCaptureStatusNone) {
-            GraphCaptureModeSuspender protector(hggcStreamCaptureModeRelaxed);
+        if (captureStatus != cudaStreamCaptureStatusNone) {
+            GraphCaptureModeSuspender protector(cudaStreamCaptureModeRelaxed);
             // Create a temporary side stream not associated with the capture
-            hggcStream_t side_stream;
-            if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
-                auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
+            cudaStream_t side_stream;
+            if (cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking) == cudaSuccess) {
+                auto stream_guard = c10::make_scope_exit([&] { cudaStreamDestroy(side_stream); });
                 // Perform Device-to-Host copy on the side stream
                 // This won't be recorded in the graph
                 if (params.topk_len_ptr) {

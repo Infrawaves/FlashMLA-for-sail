@@ -1,8 +1,8 @@
-#include <hggc.h>
+#include <cuda.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <hggc_math_constants.h>
+#include <math_constants.h>
 #include <mutex>
 #include <set>
 #include <type_traits>
@@ -123,24 +123,24 @@ fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel(
 }
 
 template<typename T, bool Fixed128Body = false>
-void launch_fused_prefill_hs64_resident(const typename T::FusedParams& params, hggcStream_t stream) {
+void launch_fused_prefill_hs64_resident(const typename T::FusedParams& params, cudaStream_t stream) {
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
     auto kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel<T, Fixed128Body>;
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     const int grid_q = std::min(params.b, get_num_sm(get_current_device()));
     kernel<<<dim3(grid_q, 1, 1), T::NUM_THREADS, bytes, stream>>>(params);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
 template<bool Norm, bool SkipNextKPrefetch, bool PerTokenScale>
-void launch_fused_prefill_hs64_persistent(const FusedHs64Params<PerTokenScale>& params, hggcStream_t stream) {
+void launch_fused_prefill_hs64_persistent(const FusedHs64Params<PerTokenScale>& params, cudaStream_t stream) {
     using T = FusedHs64PersistentPrefillTraits<Norm, SkipNextKPrefetch, PerTokenScale>;
     launch_fused_prefill_hs64_resident<T, !Norm && !SkipNextKPrefetch>(params, stream);
 }
 
 template<bool Norm, bool Group, bool WideOutput = false, bool Isolated256 = false, bool PerTokenScale,
          int HeadDim = 512>
-void launch_fused_prefill_hs64(const FusedHs64Params<PerTokenScale>& params, hggcStream_t stream) {
+void launch_fused_prefill_hs64(const FusedHs64Params<PerTokenScale>& params, cudaStream_t stream) {
     static_assert(!Isolated256 || (!Norm && Group && WideOutput));
     using T = FusedHs64PrefillTraits<Norm, Group, WideOutput, PerTokenScale, HeadDim>;
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
@@ -148,7 +148,7 @@ void launch_fused_prefill_hs64(const FusedHs64Params<PerTokenScale>& params, hgg
         if constexpr (Isolated256) return &fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel<FusedHs64Fixed256PrefillTraits<PerTokenScale>>;
         else return &fused_norm_rope_attn_rope_cast_prefill_hs64_wi_kernel<T>;
     }();
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     const int grid_q = [&] {
         if constexpr (Isolated256) {
             return std::min(params.b, get_num_sm(get_current_device()));
@@ -292,7 +292,7 @@ template<bool SinglePair>
 using AlignedInt8PrefillTraits = flashmla::dsa::hs64::Hs64KvOffsetTraits<Int8PrefillTraits<SinglePair>, uint32_t>;
 
 template<bool Channelwise, OutputFormat Format = OutputFormat::FP8>
-void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, hggcStream_t stream) {
+void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, cudaStream_t stream) {
     using T = FusedHs64Sm80PrefillTraits<Channelwise>;
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
     auto kernel = [] {
@@ -324,24 +324,24 @@ void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, 
                 kernel = &fused_norm_rope_attn_rope_cast_prefill_hs64_sm80_midq_layout_kernel<Format>;
                 struct ResolvedKernel {
                     unsigned long long context_id = 0;
-                    HGfunction function = nullptr;
+                    CUfunction function = nullptr;
                 };
                 static thread_local ResolvedKernel resolved;
-                HGcontext context = nullptr;
+                CUcontext context = nullptr;
                 unsigned long long context_id = 0;
-                const bool have_id = hgCtxGetCurrent(&context) == HGGC_SUCCESS && context != nullptr
-                    && hgCtxGetId(context, &context_id) == HGGC_SUCCESS;
-                HGfunction function = have_id && resolved.context_id == context_id ? resolved.function : nullptr;
+                const bool have_id = cuCtxGetCurrent(&context) == CUDA_SUCCESS && context != nullptr
+                    && cuCtxGetId(context, &context_id) == CUDA_SUCCESS;
+                CUfunction function = have_id && resolved.context_id == context_id ? resolved.function : nullptr;
                 if (function == nullptr) {
-                    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-                    hggcFunction_t symbol = nullptr;
-                    C10_CUDA_CHECK(hggcGetFuncBySymbol(&symbol, reinterpret_cast<const void*>(kernel)));
-                    function = reinterpret_cast<HGfunction>(symbol);
+                    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+                    cudaFunction_t symbol = nullptr;
+                    C10_CUDA_CHECK(cudaGetFuncBySymbol(&symbol, reinterpret_cast<const void*>(kernel)));
+                    function = reinterpret_cast<CUfunction>(symbol);
                     if (have_id) resolved = {context_id, function};
                 }
                 FusedHs64Params<Channelwise> launch_params = params;
                 void* arguments[] = {&launch_params};
-                CUDA_DRIVER_CHECK(hgLaunchKernel(function, params.b, 1, 1, T::NUM_THREADS, 1, 1,
+                CUDA_DRIVER_CHECK(cuLaunchKernel(function, params.b, 1, 1, T::NUM_THREADS, 1, 1,
                     bytes, stream, arguments, nullptr));
                 return;
             } else {
@@ -349,7 +349,7 @@ void launch_fused_prefill_hs64_sm80(const FusedHs64Params<Channelwise>& params, 
             }
         }
     }
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     kernel<<<dim3(params.b, 1, 1), T::NUM_THREADS, bytes, stream>>>(params);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
@@ -1635,24 +1635,24 @@ static void launch_fused_prefill_small(const Params& p) {
             // in the current context. Cache the resolved handle for this thread.
             struct ResolvedKernel {
                 unsigned long long context_id = 0;
-                HGfunction function = nullptr;
+                CUfunction function = nullptr;
             };
             static thread_local ResolvedKernel resolved;
-            HGcontext context = nullptr;
+            CUcontext context = nullptr;
             unsigned long long context_id = 0;
-            const bool have_id = hgCtxGetCurrent(&context) == HGGC_SUCCESS && context != nullptr
-                && hgCtxGetId(context, &context_id) == HGGC_SUCCESS;
-            HGfunction function = have_id && resolved.context_id == context_id ? resolved.function : nullptr;
+            const bool have_id = cuCtxGetCurrent(&context) == CUDA_SUCCESS && context != nullptr
+                && cuCtxGetId(context, &context_id) == CUDA_SUCCESS;
+            CUfunction function = have_id && resolved.context_id == context_id ? resolved.function : nullptr;
             if (function == nullptr) {
-                C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-                hggcFunction_t symbol = nullptr;
-                C10_CUDA_CHECK(hggcGetFuncBySymbol(&symbol, reinterpret_cast<const void*>(kernel)));
-                function = reinterpret_cast<HGfunction>(symbol);
+                C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+                cudaFunction_t symbol = nullptr;
+                C10_CUDA_CHECK(cudaGetFuncBySymbol(&symbol, reinterpret_cast<const void*>(kernel)));
+                function = reinterpret_cast<CUfunction>(symbol);
                 if (have_id) resolved = {context_id, function};
             }
             typename T::PrefillParams single{params};
             void* arguments[] = {&single};
-            CUDA_DRIVER_CHECK(hgLaunchKernel(function, single.h_q / T::kBlockM, 1, 1,
+            CUDA_DRIVER_CHECK(cuLaunchKernel(function, single.h_q / T::kBlockM, 1, 1,
                 T::kNThreads, 1, 1, bytes, p.stream, arguments, nullptr));
             return;
         }
@@ -1662,7 +1662,7 @@ static void launch_fused_prefill_small(const Params& p) {
         {
             std::lock_guard<std::mutex> lock(attr_mutex);
             if (configured_devices.find(device) == configured_devices.end()) {
-                C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+                C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
                 configured_devices.insert(device);
             }
         }
@@ -1813,7 +1813,7 @@ bool launch_fused_h64_prefill_split_head_wi(const Params& p, int grid_q) {
     {
         std::lock_guard<std::mutex> lock(attr_mutex);
         if (configured_devices.find(device) == configured_devices.end()) {
-            C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
             configured_devices.insert(device);
         }
     }

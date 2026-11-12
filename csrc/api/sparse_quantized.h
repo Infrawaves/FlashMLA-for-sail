@@ -293,7 +293,7 @@ inline void prepare_native_fp8_profiling_params(ppu::fmha::FmhaProfParam &profil
         return;
     const auto &params = request.params;
     std::string topk_len_str, extra_topk_len_str;
-    const auto read_lengths = [&](hggcStream_t stream) {
+    const auto read_lengths = [&](cudaStream_t stream) {
         if (params.lengths) {
             topk_len_str = profiling_params.nvtx_param2str<int>(
                 params.lengths, params.queries, stream);
@@ -304,16 +304,16 @@ inline void prepare_native_fp8_profiling_params(ppu::fmha::FmhaProfParam &profil
         }
     };
     if (params.lengths || params.extra_lengths) {
-        hggcStreamCaptureStatus capture_status;
-        hggcStreamIsCapturing(params.stream, &capture_status);
-        if (capture_status == hggcStreamCaptureStatusNone) {
+        cudaStreamCaptureStatus capture_status;
+        cudaStreamIsCapturing(params.stream, &capture_status);
+        if (capture_status == cudaStreamCaptureStatusNone) {
             read_lengths(params.stream);
         } else if (params.lse_queries == 0) {
             // Paged lengths can be outputs of captured nodes that have not executed yet.
-            GraphCaptureModeSuspender protector(hggcStreamCaptureModeRelaxed);
-            hggcStream_t side_stream;
-            if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
-                auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
+            GraphCaptureModeSuspender protector(cudaStreamCaptureModeRelaxed);
+            cudaStream_t side_stream;
+            if (cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking) == cudaSuccess) {
+                auto stream_guard = c10::make_scope_exit([&] { cudaStreamDestroy(side_stream); });
                 read_lengths(side_stream);
             }
         }
@@ -402,7 +402,7 @@ inline void execute_verify(Request &request, int64_t queries_per_request, bool s
 }
 } // namespace flashmla::quantized_attention
 
-void prepare_sparse_prefill_index_bounds(const int *, int *, int, int, int, hggcStream_t);
+void prepare_sparse_prefill_index_bounds(const int *, int *, int, int, int, cudaStream_t);
 
 std::vector<at::Tensor> sparse_quantized_fwd(
     const at::Tensor &q,       // [s_q, h_q, d_qk=512|576] bf16/e4m3

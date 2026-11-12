@@ -150,7 +150,7 @@ __device__ __forceinline__ void rotate_query(
     cutlass::arch::shared_load<16>(sine, cute::cast_smem_ptr_to_uint(coefficients + 32));
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const auto input = *reinterpret_cast<const __ppu_bfloat162 *>(&fragment[i]);
+        const auto input = *reinterpret_cast<const __nv_bfloat162 *>(&fragment[i]);
         const auto value = splitkv::apply_rope(__bfloat1622float2(input), cosine[i], sine[i]);
         const auto output = FLASH_MLA_FLOAT22BF162_RN(value);
         fragment[i] = *reinterpret_cast<const uint32_t *>(&output);
@@ -197,7 +197,7 @@ __device__ __forceinline__ float query_rms_partial(const Element* q, int head, i
         cutlass::arch::shared_load<16>(values, base + cube * kRows * 64 * sizeof(Element));
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const auto input = *reinterpret_cast<const __ppu_bfloat162*>(&values[i]);
+            const auto input = *reinterpret_cast<const __nv_bfloat162*>(&values[i]);
             const auto pair = __bfloat1622float2(input);
             even = fmaf(pair.x, pair.x, even);
             odd = fmaf(pair.y, pair.y, odd);
@@ -285,14 +285,14 @@ struct TileScale {
 template<bool Plain>
 __device__ __forceinline__ void store_fp8_packed_with_scale(
     const PairedKvBank &dst, uint32_t offset, uint4 packed, TileScale<Plain> packed_scale) {
-    const auto scale2 = *reinterpret_cast<const __ppu_bfloat162 *>(&packed_scale.bits);
+    const auto scale2 = *reinterpret_cast<const __nv_bfloat162 *>(&packed_scale.bits);
     auto unpack_pair = [&](uint32_t bits) {
-        auto x = *reinterpret_cast<const __ppu_bfloat162 *>(&bits);
+        auto x = *reinterpret_cast<const __nv_bfloat162 *>(&bits);
         if constexpr (Plain) {
             // Restore E4M3 before applying UE8M0. Folding 2^120 into a
             // scale >= 256 would overflow BF16 even for finite results.
             const uint32_t bias = 0x7b807b80u;
-            x = __hmul2(x, *reinterpret_cast<const __ppu_bfloat162 *>(&bias));
+            x = __hmul2(x, *reinterpret_cast<const __nv_bfloat162 *>(&bias));
         }
         return __hmul2(x, scale2);
     };
@@ -305,8 +305,8 @@ __device__ __forceinline__ void store_fp8_packed_with_scale(
         const uint32_t hi_b = (w & 0x80808080u) | ((w >> 4) & 0x07070707u);
         const uint32_t u0 = __byte_perm(lo_b, hi_b, 0x5140u);
         const uint32_t u1 = __byte_perm(lo_b, hi_b, 0x7362u);
-        const __ppu_bfloat162 r0 = unpack_pair(u0);
-        const __ppu_bfloat162 r1 = unpack_pair(u1);
+        const __nv_bfloat162 r0 = unpack_pair(u0);
+        const __nv_bfloat162 r1 = unpack_pair(u1);
         out_w[i * 2] = *reinterpret_cast<const uint32_t *>(&r0);
         out_w[i * 2 + 1] = *reinterpret_cast<const uint32_t *>(&r1);
     }
@@ -426,7 +426,7 @@ struct PackedSwaRow {
 };
 
 __device__ __forceinline__ uint32_t fp8x2_to_unbiased_bf16x2(uint16_t pair) {
-    const auto h2 = static_cast<__half2>(*reinterpret_cast<const __hg_fp8x2_e4m3 *>(&pair));
+    const auto h2 = static_cast<__half2>(*reinterpret_cast<const __nv_fp8x2_e4m3 *>(&pair));
     const uint32_t bits = *reinterpret_cast<const uint32_t *>(&h2);
     return (bits & 0x80008000u) | ((bits >> 3) & 0x0fff0fffu);
 }
@@ -446,14 +446,14 @@ __device__ __forceinline__ PackedSwaRow load_swa_row(
 
 template<bool Second>
 __device__ __forceinline__ void expand_swa_fragment(const PairedKvBank &bank, const PackedSwaRow &row) {
-    const auto scale = *reinterpret_cast<const __ppu_bfloat162 *>(&row.scale);
+    const auto scale = *reinterpret_cast<const __nv_bfloat162 *>(&row.scale);
     const auto decode_word = [&](uint32_t w) {
         const uint32_t lo_b = (w << 4) & 0xf0f0f0f0u;
         const uint32_t hi_b = (w & 0x80808080u) | ((w >> 4) & 0x07070707u);
         const uint32_t u_lo = __byte_perm(lo_b, hi_b, 0x5140u);
         const uint32_t u_hi = __byte_perm(lo_b, hi_b, 0x7362u);
-        const auto low = __hmul2(*reinterpret_cast<const __ppu_bfloat162 *>(&u_lo), scale);
-        const auto high = __hmul2(*reinterpret_cast<const __ppu_bfloat162 *>(&u_hi), scale);
+        const auto low = __hmul2(*reinterpret_cast<const __nv_bfloat162 *>(&u_lo), scale);
+        const auto high = __hmul2(*reinterpret_cast<const __nv_bfloat162 *>(&u_hi), scale);
         return make_uint2(*reinterpret_cast<const uint32_t *>(&low),
                           *reinterpret_cast<const uint32_t *>(&high));
     };
@@ -504,8 +504,8 @@ struct Fp4Row {
 };
 
 __device__ __forceinline__ uint32_t unpack_extra_scales(uint16_t codes) {
-    const auto pair = *reinterpret_cast<const __hg_fp8x2_e4m3 *>(&codes);
-    const __ppu_bfloat162 converted = FLASH_MLA_FLOAT22BF162_RN(static_cast<float2>(pair));
+    const auto pair = *reinterpret_cast<const __nv_fp8x2_e4m3 *>(&codes);
+    const __nv_bfloat162 converted = FLASH_MLA_FLOAT22BF162_RN(static_cast<float2>(pair));
     return *reinterpret_cast<const uint32_t *>(&converted);
 }
 
@@ -626,9 +626,9 @@ __device__ __forceinline__ void expand_extra_word(
     const auto decoded = hs64_fp4_word_shared_sign<true>(word);
     // Broadcast the selected BF16 half without an integer multiply.
     const uint32_t scale = hs64_broadcast_bf16_scale<Word / 2>(row.scales);
-    const auto scale2 = *reinterpret_cast<const __ppu_bfloat162 *>(&scale);
+    const auto scale2 = *reinterpret_cast<const __nv_bfloat162 *>(&scale);
     auto apply = [&](uint32_t values) {
-        const auto v = __hmul2(*reinterpret_cast<const __ppu_bfloat162 *>(&values), scale2);
+        const auto v = __hmul2(*reinterpret_cast<const __nv_bfloat162 *>(&values), scale2);
         return *reinterpret_cast<const uint32_t *>(&v);
     };
     const uint4 output{apply(decoded.x), apply(decoded.y), apply(decoded.z), apply(decoded.w)};
@@ -3995,7 +3995,7 @@ static bool use_two_wave_fp8_large_cache(int queries, int page_size, int grouped
 template<typename T, auto Kernel = &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<T>,
          bool CacheSmemAttribute = false>
 static void launch_fused_hs64_wi(
-    const typename T::FusedParams& params, int grid_rows, hggcStream_t stream) {
+    const typename T::FusedParams& params, int grid_rows, cudaStream_t stream) {
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
     auto kernel = Kernel;
     if constexpr (flashmla::dsa::hs64::kHs64HeadSplit<T> && !CacheSmemAttribute) {
@@ -4048,11 +4048,11 @@ static void launch_fused_hs64_wi(
         const int device = get_current_device();
         std::lock_guard<std::mutex> lock(attr_mutex);
         if (configured_devices.find(device) == configured_devices.end()) {
-            C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
             configured_devices.insert(device);
         }
     } else {
-        C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     }
     dim3 grid(1, 1, grid_rows);
     if constexpr (flashmla::dsa::hs64::kHs64HeadSplit<T>) {
@@ -4066,7 +4066,7 @@ static void launch_fused_hs64_wi(
 
 template<bool Norm, bool ExtraFP4, int MainCapacity, flashmla::dsa::hs64::Hs64Worklist Worklist,
          int Arch, bool FloatKV, bool PerTokenScale, bool Generic = false, bool HasExtra = true>
-static void launch_fused_hs64_packed(const FusedHs64Params<PerTokenScale>& params, hggcStream_t stream) {
+static void launch_fused_hs64_packed(const FusedHs64Params<PerTokenScale>& params, cudaStream_t stream) {
     using T = FusedHs64PackedTraits<Norm, ExtraFP4, MainCapacity, Worklist,
                                   Arch, FloatKV, PerTokenScale, Generic, HasExtra>;
     const int grid_rows = Worklist == flashmla::dsa::hs64::Hs64Worklist::Single
@@ -4288,7 +4288,7 @@ constexpr int kSmallSplitMaxRows = 19;
 constexpr int kSmallSplitMaxSlots = 40;
 
 static bool get_hs64_small_split_scratch(
-    int device, hggcStream_t stream,
+    int device, cudaStream_t stream,
     flashmla::dsa::hs64::head_split::Hs64SmallSplitScratch& out) {
     using Scratch = flashmla::dsa::hs64::head_split::Hs64SmallSplitScratch;
     static std::mutex mu;
@@ -4300,9 +4300,9 @@ static bool get_hs64_small_split_scratch(
         out = it->second;
         return true;
     }
-    hggcStreamCaptureStatus capture_status = hggcStreamCaptureStatusNone;
-    if (hggcStreamIsCapturing(stream, &capture_status) != hggcSuccess ||
-        capture_status != hggcStreamCaptureStatusNone) {
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture_status) != cudaSuccess ||
+        capture_status != cudaStreamCaptureStatusNone) {
         return false;
     }
     const size_t acc_bytes = size_t(kSmallSplitMaxSlots) * 16 * 512 * sizeof(float4);
@@ -4310,14 +4310,14 @@ static bool get_hs64_small_split_scratch(
     const size_t arr_bytes = size_t(kSmallSplitMaxRows + 1) * sizeof(int);
     const size_t total = acc_bytes + 2 * lse_bytes + 256 + arr_bytes;
     void* raw = nullptr;
-    C10_CUDA_CHECK(hggcMalloc(&raw, total));
+    C10_CUDA_CHECK(cudaMalloc(&raw, total));
     uint8_t* base = reinterpret_cast<uint8_t*>(raw);
     Scratch sc{};
     sc.acc = reinterpret_cast<float*>(base);
     sc.lse_max = reinterpret_cast<float*>(base + acc_bytes);
     sc.lse_sum = reinterpret_cast<float*>(base + acc_bytes + lse_bytes);
     sc.arrived = reinterpret_cast<int*>(base + acc_bytes + 2 * lse_bytes + 256);
-    C10_CUDA_CHECK(hggcMemsetAsync(sc.arrived, 0, arr_bytes, stream));
+    C10_CUDA_CHECK(cudaMemsetAsync(sc.arrived, 0, arr_bytes, stream));
     cache[key] = sc;
     out = sc;
     return true;
@@ -4430,7 +4430,7 @@ fused_hs64_tail_wave_split_wi_kernel(
 
 template<typename T>
 static bool try_launch_fused_hs64_tail_wave_split(
-    const typename T::FusedParams& params, hggcStream_t stream, int min_r, int max_w) {
+    const typename T::FusedParams& params, cudaStream_t stream, int min_r, int max_w) {
     constexpr int kCores = kFusedHs64PackedSmCount<89>;
     const int w = params.b / kCores;
     const int r = params.b % kCores;
@@ -4445,8 +4445,8 @@ static bool try_launch_fused_hs64_tail_wave_split(
     {
         std::lock_guard<std::mutex> lock(attr_mutex);
         if (configured_devices.find(device) == configured_devices.end()) {
-            C10_CUDA_CHECK(hggcFuncSetAttribute(
-                kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
             configured_devices.insert(device);
         }
     }
@@ -4457,7 +4457,7 @@ static bool try_launch_fused_hs64_tail_wave_split(
 
 template<typename T>
 static bool try_launch_fused_hs64_small_split(
-    const typename T::FusedParams& params, hggcStream_t stream) {
+    const typename T::FusedParams& params, cudaStream_t stream) {
     if (params.b < 1 || params.b > kSmallSplitMaxRows) return false;
     constexpr int kCores = kFusedHs64PackedSmCount<89>;
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
@@ -4470,8 +4470,8 @@ static bool try_launch_fused_hs64_small_split(
     {
         std::lock_guard<std::mutex> lock(attr_mutex);
         if (configured_devices.find(device) == configured_devices.end()) {
-            C10_CUDA_CHECK(hggcFuncSetAttribute(
-                kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
             configured_devices.insert(device);
         }
     }
@@ -5048,7 +5048,7 @@ struct SharedHs64Decode : wi::FusedHs64ExactOnlineTraits<
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const int head = wg * 32 + g * 8 + head_lane;
-            auto *dst = reinterpret_cast<__ppu_bfloat162*>(
+            auto *dst = reinterpret_cast<__nv_bfloat162*>(
                 row + int64_t(head) * p.o_row_stride);
             const float inv = normalizers[g];
 
@@ -5100,7 +5100,7 @@ __global__ void __launch_bounds__(512, 1, 1) flash_sparse_decode_wg_kernel_hs64_
 #endif
 }
 
-static bool launch_shared_fp8_decode(const wi::FusedHs64Params<false>& view, hggcStream_t stream) {
+static bool launch_shared_fp8_decode(const wi::FusedHs64Params<false>& view, cudaStream_t stream) {
     const int rows = view.b;
     constexpr size_t bytes = sizeof(SharedHs64Decode<false>::SharedMemoryPlan);
     static_assert(bytes == sizeof(SharedHs64Decode<true>::SharedMemoryPlan));
@@ -5111,13 +5111,13 @@ static bool launch_shared_fp8_decode(const wi::FusedHs64Params<false>& view, hgg
                 : view.topk == 256 ? &flash_sparse_decode_wg_kernel_hs64_head_split<true>
                 : strided ? &flash_sparse_decode_wg_kernel_hs64_head_split<false, true>
                           : &flash_sparse_decode_wg_kernel_hs64_head_split<false>;
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     kernel<<<dim3(1, 1, strided ? 4 * 39 : 39), 512, bytes, stream>>>(view);
     CHECK_CUDA_KERNEL_LAUNCH();
     return true;
 }
 
-bool try_v41_fp8_head_split(const Flash_fwd_params& p, hggcStream_t stream) {
+bool try_v41_fp8_head_split(const Flash_fwd_params& p, cudaStream_t stream) {
     // Called only for packed FP8/FP8 on SM89 with 39 CUs. Both pools
     // have contiguous 528-byte rows and the CA index copy is vectorized.
     const int sq = p.q_orig;

@@ -94,9 +94,9 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
     }
 }
 
-void get_mla_metadata_func(Mla_metadata_params &params, hggcStream_t stream) {
+void get_mla_metadata_func(Mla_metadata_params &params, cudaStream_t stream) {
     int smem_size = sizeof(int) * (params.batch_size*3+1);
-    CHECK_CUDA(hggcFuncSetAttribute(get_mla_metadata_kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    CHECK_CUDA(cudaFuncSetAttribute(get_mla_metadata_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
     get_mla_metadata_kernel<<<1, 32, smem_size, stream>>>(params);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
@@ -160,7 +160,7 @@ get_mla_uniform_sparse_metadata_kernel(__grid_constant__ const Mla_metadata_para
     FLASH_DEVICE_ASSERT(row == params.batch_size && row_block == 0 && row_splits == 0);
 }
 
-void get_mla_uniform_sparse_metadata_func(Mla_metadata_params &params, hggcStream_t stream) {
+void get_mla_uniform_sparse_metadata_func(Mla_metadata_params &params, cudaStream_t stream) {
     if (params.topk <= 0 || params.extra_topk < 0 || params.topk_length || params.extra_topk_length
         || params.batch_size <= 0 || params.num_sm_parts <= 0 || params.block_size_n <= 0
         || params.fixed_overhead_num_blocks < 0) {

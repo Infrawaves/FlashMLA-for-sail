@@ -1674,12 +1674,12 @@ void launch_fused_decode_splitkv(
             static std::mutex attr_mutex;
             static std::set<std::tuple<const void*, int, size_t>> attr_configured;
             int device = 0;
-            C10_CUDA_CHECK(hggcGetDevice(&device));
+            C10_CUDA_CHECK(cudaGetDevice(&device));
             const auto key = std::make_tuple(reinterpret_cast<const void*>(kernel), device, launch_smem_size);
             std::lock_guard<std::mutex> lock(attr_mutex);
             if (attr_configured.find(key) == attr_configured.end()) {
-                C10_CUDA_CHECK(hggcFuncSetAttribute(
-                    kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, launch_smem_size));
+                C10_CUDA_CHECK(cudaFuncSetAttribute(
+                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, launch_smem_size));
                 attr_configured.insert(key);
             }
         }

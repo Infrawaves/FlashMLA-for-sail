@@ -27,7 +27,7 @@ struct TileParams {
     int64_t stride_kv_s_kv, stride_kv_h_kv;
     int64_t stride_indices_s_q, stride_indices_h_kv;
     void *out, *max_logits, *lse;
-    hggcStream_t stream;
+    cudaStream_t stream;
     int quant_page_size;
     int64_t quant_block_stride;
 
@@ -667,12 +667,12 @@ __forceinline__ __device__ void CacheSupplier::load(
             alignas(16) typename T::InputT packed[8];
             if(valid && fp4) {
                 const uint4 values = flash::fp4_word_to_bf16x2_bits(uint32_t(bits));
-                const __ppu_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
-                auto* output = reinterpret_cast<__ppu_bfloat162*>(packed);
-                output[0] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.x), scale2);
-                output[1] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.y), scale2);
-                output[2] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.z), scale2);
-                output[3] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.w), scale2);
+                const __nv_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
+                auto* output = reinterpret_cast<__nv_bfloat162*>(packed);
+                output[0] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.x), scale2);
+                output[1] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.y), scale2);
+                output[2] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.z), scale2);
+                output[3] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.w), scale2);
             } else {
                 #pragma unroll
                 for(int i = 0; i < 8; ++i) {
@@ -1233,7 +1233,7 @@ void launch(const Params& params) {
         if(params.topk_length == nullptr) {
             using V = NativePrefillConfig<Heads, EnableNorm, Arch, PerTokenScale>;
             auto native_kernel = &fused_norm_rope_attn_rope_cast_wi_kernel<V>;
-            C10_CUDA_CHECK(hggcFuncSetAttribute(native_kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(native_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
             native_kernel<<<dim3(params.s_q, 1, 1), V::NUM_THREADS, bytes, params.stream>>>(kernel_params);
             CHECK_CUDA_KERNEL_LAUNCH();
             return;
@@ -1243,14 +1243,14 @@ void launch(const Params& params) {
         if(params.extra_topk > 0) {
             using V = VectorDecodeConfig<Heads, EnableNorm, ExtraFP4, Arch, PerTokenScale>;
             auto vector_kernel = &fused_norm_rope_attn_rope_cast_wi_kernel<V>;
-            C10_CUDA_CHECK(hggcFuncSetAttribute(vector_kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(vector_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
             vector_kernel<<<dim3(params.s_q, 1, 1), V::NUM_THREADS, bytes, params.stream>>>(kernel_params);
             CHECK_CUDA_KERNEL_LAUNCH();
             return;
         }
     }
     auto kernel = &fused_norm_rope_attn_rope_cast_wi_kernel<T>;
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     kernel<<<dim3(params.s_q, 1, 1), T::NUM_THREADS, bytes, params.stream>>>(kernel_params);
     CHECK_CUDA_KERNEL_LAUNCH();
 }

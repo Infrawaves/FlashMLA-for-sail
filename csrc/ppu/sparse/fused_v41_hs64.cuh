@@ -594,7 +594,7 @@ struct FusedHs64Traits : Base {
 
         if constexpr (T::kHeadSplitBf16Output) {
             // PV already owns disjoint adjacent pairs in the packed output layout.
-            auto *out = reinterpret_cast<__ppu_bfloat162 *>(p.out_fp8) + int64_t(query) * kRows * kHeadDim / 2;
+            auto *out = reinterpret_cast<__nv_bfloat162 *>(p.out_fp8) + int64_t(query) * kRows * kHeadDim / 2;
             const int lane_offset = 16 * (lane / 4) + (pv_warp / 2) * 512
                 + (pv_warp & 1) * 4 + (lane & 3);
             auto store_bf16_groups = [&](auto rotate_group) {

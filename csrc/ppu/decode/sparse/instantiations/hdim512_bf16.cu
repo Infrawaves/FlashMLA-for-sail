@@ -4,10 +4,10 @@
 
 #include "decode/sparse/splitkv_mla.cuh"
 
-template void run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, false, 512, 512, false, false>(Flash_fwd_params &params, hggcStream_t stream);
-template void run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 512, 512, false, false>(Flash_fwd_params &params, hggcStream_t stream);
-template void run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 512, 512, true, false>(Flash_fwd_params &params, hggcStream_t stream);
-template void run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 512, 512, true, true>(Flash_fwd_params &params, hggcStream_t stream);
+template void run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, false, 512, 512, false, false>(Flash_fwd_params &params, cudaStream_t stream);
+template void run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 512, 512, false, false>(Flash_fwd_params &params, cudaStream_t stream);
+template void run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 512, 512, true, false>(Flash_fwd_params &params, cudaStream_t stream);
+template void run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 512, 512, true, true>(Flash_fwd_params &params, cudaStream_t stream);
 
 namespace flashmla::dsa::v41 {
 namespace {
@@ -40,11 +40,11 @@ flash_sparse_decode_fwd_h8_fp8_fp4_direct_kernel(__grid_constant__ const Flash_f
 }
 } // namespace
 
-void run_h8_fp8_fp4_direct(Flash_fwd_params &params, hggcStream_t stream) {
+void run_h8_fp8_fp4_direct(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr auto shared_bytes = H8DirectTraits::kSmemSizeAccum
         + H8DirectTraits::kBlockN * 2 * sizeof(int);
     auto kernel = &flash_sparse_decode_fwd_h8_fp8_fp4_direct_kernel;
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
     kernel<<<dim3(1, 1, params.num_sm_parts), H8DirectTraits::kNThreads, shared_bytes, stream>>>(params);
     CHECK_CUDA_KERNEL_LAUNCH();
 }

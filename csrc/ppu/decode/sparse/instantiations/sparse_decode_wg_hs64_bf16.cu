@@ -7,7 +7,7 @@ template void flashmla::dsa::hs64::run_flash_sparse_prefill_fwd_hs64<576, 89>(Sp
 
 namespace flashmla::dsa::hs64 {
 template<Hs64Worklist W>
-static void run_v40_complete_decode(Flash_fwd_params &params, hggcStream_t stream) {
+static void run_v40_complete_decode(Flash_fwd_params &params, cudaStream_t stream) {
     using T = Hs64V40CompleteDecode<W>;
     static_assert(kPackedMain<T> == 0);
     if (params.extra_topk >= 0) {
@@ -18,7 +18,7 @@ static void run_v40_complete_decode(Flash_fwd_params &params, hggcStream_t strea
 }
 
 void run_flash_sparse_decode_wg_kernel_hs64_v40_fp8(
-    Flash_fwd_params &params, hggcStream_t stream) {
+    Flash_fwd_params &params, cudaStream_t stream) {
     const int sq = params.q_orig;
     const int64_t queries = int64_t(params.b) * sq;
     FLASH_ASSERT(params.b > 0 && sq > 0 && params.h == 1 && params.ngroups == 64 &&
@@ -55,7 +55,7 @@ struct Hs64LegacyInt8Decode : Hs64Traits<HeadDim, true, 80> {
     static constexpr int kBytesPerToken = HeadDim == 576 ? 656 : 576;
 };
 
-void run_legacy_int8_decode(Flash_fwd_params &params, hggcStream_t stream) {
+void run_legacy_int8_decode(Flash_fwd_params &params, cudaStream_t stream) {
     if (params.d == 576) {
         launch_flash_sparse_decode_wg_hs64<Hs64LegacyInt8Decode<576>, false>(params, stream);
     } else {
@@ -64,7 +64,7 @@ void run_legacy_int8_decode(Flash_fwd_params &params, hggcStream_t stream) {
 }
 
 void run_flash_sparse_decode_wg_kernel_hs64(
-    Flash_fwd_params &params, hggcStream_t stream,
+    Flash_fwd_params &params, cudaStream_t stream,
     bool is_v41_fp8, bool is_extra_fp4) {
     if (is_v41_fp8) {
         FLASH_ASSERT(params.d == 512 && params.ngroups == 64 && params.q_orig > 0);
@@ -110,7 +110,7 @@ using PackedCodec = std::conditional_t<ExtraFP4, Hs64PackedDecode<MainCapacity, 
         Hs64PackedFp8ExtraDecode, Hs64PackedFp8ExtraWorklist<MainCapacity, W>>>;
 
 template<bool ExtraFP4>
-static void run_v41_packed_page_decode_typed(Flash_fwd_params &params, hggcStream_t stream) {
+static void run_v41_packed_page_decode_typed(Flash_fwd_params &params, cudaStream_t stream) {
     if (params.topk == 256) {
         launch_flash_sparse_decode_wg_hs64<PackedCodec<256, Hs64Worklist::Batch, ExtraFP4>, true>(params, stream);
         return;
@@ -139,7 +139,7 @@ static void run_v41_packed_page_decode_typed(Flash_fwd_params &params, hggcStrea
     launch_flash_sparse_decode_wg_hs64<PackedCodec<128, Hs64Worklist::Single, ExtraFP4>, true>(params, stream);
 }
 
-void run_v41_packed_page_decode(Flash_fwd_params &params, hggcStream_t stream, bool sm80) {
+void run_v41_packed_page_decode(Flash_fwd_params &params, cudaStream_t stream, bool sm80) {
     if (sm80) {
         using FloatKV = Hs64PackedDecode<128, Hs64Worklist::Single, 80, true>;
         using IntKV = Hs64PackedDecode<128, Hs64Worklist::Single, 80, false>;

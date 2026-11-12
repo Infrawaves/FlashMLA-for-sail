@@ -23,7 +23,7 @@ struct Params {
     int32_t* __restrict__ scale_factors_permuted;
     uint64_t stride_scale_factors_permuted_dim1;
 
-    hggcStream_t stream;
+    cudaStream_t stream;
 };
 
 void run_permute_q_b_proj_kernel(const Params& params);
@@ -51,7 +51,7 @@ struct Params {
     int32_t* __restrict__ scale_factors_permuted;
     uint64_t stride_scale_factors_permuted_dim0, stride_scale_factors_permuted_dim2;
 
-    hggcStream_t stream;
+    cudaStream_t stream;
 };
 
 void run_permute_wv_proj_kernel(const Params& params);

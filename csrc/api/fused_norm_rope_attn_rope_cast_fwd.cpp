@@ -10,8 +10,8 @@
 #include "ppuxx/decode/combine/fused_v41.h"
 #include "v32_tail_plan.h"
 
-void get_mla_metadata_func(Mla_metadata_params &params, hggcStream_t stream);
-void get_mla_uniform_sparse_metadata_func(Mla_metadata_params &params, hggcStream_t stream);
+void get_mla_metadata_func(Mla_metadata_params &params, cudaStream_t stream);
+void get_mla_uniform_sparse_metadata_func(Mla_metadata_params &params, cudaStream_t stream);
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 void run_fused_norm_rope_attn_rope_cast_decode_fp8_channelwise(const Params& params);
@@ -737,15 +737,15 @@ std::vector<at::Tensor> fused_prefill_impl(
     p.lse = lse.data_ptr<float>();
     ppu::fmha::FmhaProfParam fmha_prof_params;
     if (ppu::fmha::ProfilingInterface::Instance().get_op_info()) {
-        hggcStreamCaptureStatus capture_status;
-        hggcStreamIsCapturing(p.stream, &capture_status);
+        cudaStreamCaptureStatus capture_status;
+        cudaStreamIsCapturing(p.stream, &capture_status);
         std::string topk_len_str;
         if (p.topk_length) {
-            if (capture_status != hggcStreamCaptureStatusNone) {
-                GraphCaptureModeSuspender protector(hggcStreamCaptureModeRelaxed);
-                hggcStream_t side_stream;
-                if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
-                    auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
+            if (capture_status != cudaStreamCaptureStatusNone) {
+                GraphCaptureModeSuspender protector(cudaStreamCaptureModeRelaxed);
+                cudaStream_t side_stream;
+                if (cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking) == cudaSuccess) {
+                    auto stream_guard = c10::make_scope_exit([&] { cudaStreamDestroy(side_stream); });
                     topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, side_stream);
                 }
             } else {
@@ -966,15 +966,15 @@ std::vector<at::Tensor> fused_decode_impl(
     p.lse = lse.data_ptr<float>();
     ppu::fmha::FmhaProfParam fmha_prof_params;
     if (ppu::fmha::ProfilingInterface::Instance().get_op_info()) {
-        hggcStreamCaptureStatus capture_status;
-        hggcStreamIsCapturing(p.stream, &capture_status);
+        cudaStreamCaptureStatus capture_status;
+        cudaStreamIsCapturing(p.stream, &capture_status);
         std::string topk_len_str;
         std::string extra_topk_len_str;
-        if (!native_compute && capture_status != hggcStreamCaptureStatusNone) {
-            GraphCaptureModeSuspender protector(hggcStreamCaptureModeRelaxed);
-            hggcStream_t side_stream;
-            if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
-                auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
+        if (!native_compute && capture_status != cudaStreamCaptureStatusNone) {
+            GraphCaptureModeSuspender protector(cudaStreamCaptureModeRelaxed);
+            cudaStream_t side_stream;
+            if (cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking) == cudaSuccess) {
+                auto stream_guard = c10::make_scope_exit([&] { cudaStreamDestroy(side_stream); });
                 if (p.topk_length) {
                     topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, side_stream);
                 }
@@ -982,7 +982,7 @@ std::vector<at::Tensor> fused_decode_impl(
                     extra_topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.extra_topk_length, p.s_q, side_stream);
                 }
             }
-        } else if (capture_status == hggcStreamCaptureStatusNone) {
+        } else if (capture_status == cudaStreamCaptureStatusNone) {
             if (p.topk_length) {
                 topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, p.stream);
             }
@@ -1107,11 +1107,11 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode_fp8_rows(
 int64_t native_fp8_capture_id(const at::Tensor& q) {
     KU_CHECK_DEVICE(q);
     at::cuda::CUDAGuard guard(q.device());
-    hggcStreamCaptureStatus status{};
+    cudaStreamCaptureStatus status{};
     unsigned long long capture_id = 0;
-    C10_CUDA_CHECK(hggcStreamGetCaptureInfo(
+    C10_CUDA_CHECK(cudaStreamGetCaptureInfo(
         at::cuda::getCurrentCUDAStream().stream(), &status, &capture_id));
-    return status == hggcStreamCaptureStatusActive ? static_cast<int64_t>(capture_id) : 0;
+    return status == cudaStreamCaptureStatusActive ? static_cast<int64_t>(capture_id) : 0;
 }
 
 std::vector<at::Tensor> permute_q_b_proj(

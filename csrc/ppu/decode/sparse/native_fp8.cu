@@ -408,12 +408,12 @@ static void launch_native_d512_small(const flashmla::sparse_native_fp8::Attentio
     int launch_shared = Shared;
     if constexpr (Heads == 16 && GuardRequests && !SharedRequests) {
         int device = 0;
-        hggcGetDevice(&device);
+        cudaGetDevice(&device);
         static thread_local int previous_device = -1, shared_per_cu = 0, cache_bytes = 0;
         if (previous_device != device) {
-            hggcDeviceGetAttribute(&shared_per_cu, hggcDevAttrMaxSharedMemoryPerMultiprocessor,
+            cudaDeviceGetAttribute(&shared_per_cu, cudaDevAttrMaxSharedMemoryPerMultiprocessor,
                                    device);
-            hggcDeviceGetAttribute(&cache_bytes, hggcDevAttrL2CacheSize, device);
+            cudaDeviceGetAttribute(&cache_bytes, cudaDevAttrL2CacheSize, device);
             previous_device = device;
         }
         // One padded key tile per request must not change residency at the
@@ -435,7 +435,7 @@ static void launch_native_d512_small(const flashmla::sparse_native_fp8::Attentio
         if (!cache_reuse && !repeated_pool)
             launch_shared = max(Shared, ((shared_per_cu / 3) / 256 + 1) * 256);
     }
-    hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, launch_shared);
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, launch_shared);
     kernel<<<params.queries, 256, launch_shared, params.stream>>>(
         params.q, static_cast<const E4M3 *>(params.kv), params.idx,
         static_cast<cutlass::bfloat16_t *>(params.out), params.scale,
@@ -451,7 +451,7 @@ void run_native_d512_compact(const flashmla::sparse_native_fp8::AttentionParams 
         constexpr int Threads = 512;
         constexpr int Shared = (64 + 128) * 512 + 64 * 128 + 128 * 4 + 11 * 64 * 4 + 256;
         auto kernel = flash_fwd_sparse_fp8_std_kernel<64, 512, false, Threads, 0, false, 64, 128>;
-        hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared);
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared);
         kernel<<<dim3(int64_t(params.queries) * (params.heads / 64)), Threads, Shared,
                  params.stream>>>(params.q, static_cast<const E4M3 *>(params.kv), params.idx,
                                   static_cast<cutlass::bfloat16_t *>(params.out), params.scale, 1,
@@ -509,7 +509,7 @@ void launch_native_d512_dual_compact(const flashmla::sparse_native_fp8::Attentio
     constexpr int GatherLanes = Heads == 64 ? 4 : 8;
     auto kernel = flash_fwd_sparse_fp8_std_kernel<BM, 512, false, 256, Prefix, GuardRequests, Heads,
                                                   64, true, GatherLanes>;
-    hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared);
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared);
     kernel<<<dim3(int64_t(params.queries) * (Heads == 64 ? params.heads / 64 : 1)), 256, Shared,
              params.stream>>>(
         params.q, static_cast<const E4M3 *>(params.kv), params.idx,
@@ -620,13 +620,13 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
                 packed = flashmla::sparse_native_fp8::pack_v32_bf16_16(
                     src, io.inv_q_scale, rope, (c - 512) / 2);
             } else if (q_bf16) {
-                const auto *q = static_cast<const __ppu_bfloat16_raw *>(qraw) +
+                const auto *q = static_cast<const __nv_bfloat16_raw *>(qraw) +
                                 (long)query * qstride_t + (long)(head + r) * qstride_h + c;
-                auto *pairs = reinterpret_cast<__hg_fp8x2_storage_t *>(&packed);
+                auto *pairs = reinterpret_cast<__nv_fp8x2_storage_t *>(&packed);
                 CUTE_UNROLL
                 for (int j = 0; j < 8; j++)
                     pairs[j] = flashmla::sparse_native_fp8::pack_e4m3_pair(
-                        *reinterpret_cast<const __ppu_bfloat162_raw *>(q + j * 2));
+                        *reinterpret_cast<const __nv_bfloat162_raw *>(q + j * 2));
             } else
                 packed = *reinterpret_cast<const uint128_t *>(
                     static_cast<const F8 *>(qraw) + ((long)query * heads + head + r) * D + c);
@@ -691,7 +691,7 @@ void launch_attention(const flashmla::sparse_native_fp8::AttentionParams &params
         io.q = params.q;
         input = io;
     } else input = params.q;
-    hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Smem);
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Smem);
     kernel<<<dim3(int64_t(params.queries) * params.splits * ((params.heads + BM - 1) / BM)),
              2 * (BM / 16) * 4 * 32, Smem, params.stream>>>(
         input, static_cast<const F8 *>(params.kv), params.idx,
@@ -904,7 +904,7 @@ void launch_verify_stream(const flashmla::sparse_native_fp8::AttentionParams &pa
     auto kernel = native_verify_stream_kernel<D, ST, H, Dual, Window, BM, Prefix>;
     const int mask_queries = min(params.qpr, 1 + (BM + logical_heads - 2) / logical_heads);
     const int shared = H == 0 ? ((Smem + 15) & ~15) + mask_queries * (params.width / 32 + 1) * 4 : Smem;
-    hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared);
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
     const int tiles = (params.qpr * logical_heads + BM - 1) / BM;
     const dim3 grid = H == 0 ? dim3(tiles * params.batch) : dim3(params.batch, tiles);
     kernel<<<grid, 2 * (BM / 16) * 4 * 32, shared, params.stream>>>(

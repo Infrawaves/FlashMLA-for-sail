@@ -16,7 +16,7 @@
 namespace flash {
 
 using namespace cute;
-using fp8_e8m0 = __hg_fp8_e8m0;
+using fp8_e8m0 = __nv_fp8_e8m0;
 using cutlass::arch::NamedBarrier;
 
 template<typename T, int Size>
@@ -38,25 +38,25 @@ __device__ __forceinline__ void cvt_fp8_bf16(const fp8T* src_ptr, bf16T* dst_ptr
         dst_ptr[m] = (bf16T)(src_ptr[m])*scale_bf162;
     }
 
-    // TODO: acceleration with bf162/__hg_fp8x4_e4m3/float4.
+    // TODO: acceleration with bf162/__nv_fp8x4_e4m3/float4.
     // static_assert(Size % 4== 0);
     // // static_assert(sizeof(fp8T) == 8);
-    // __ppu_bfloat162 scale_bf162 = __float2bfloat162_rn(scale);
-    // const __hg_fp8x4_e4m3* src_fp82 =  reinterpret_cast<const __hg_fp8x4_e4m3*>(src_ptr);
-    // __ppu_bfloat162* dst_bf162 =  reinterpret_cast<__ppu_bfloat162*>(dst_ptr);
+    // __nv_bfloat162 scale_bf162 = __float2bfloat162_rn(scale);
+    // const __nv_fp8x4_e4m3* src_fp82 =  reinterpret_cast<const __nv_fp8x4_e4m3*>(src_ptr);
+    // __nv_bfloat162* dst_bf162 =  reinterpret_cast<__nv_bfloat162*>(dst_ptr);
 }
 
 
 struct fp8x8 {
-    __hg_fp8x4_e4m3 lo;
-    __hg_fp8x4_e4m3 hi;
+    __nv_fp8x4_e4m3 lo;
+    __nv_fp8x4_e4m3 hi;
 };
 
 struct bf16x8 {
-    __ppu_bfloat162 a01;
-    __ppu_bfloat162 a23;
-    __ppu_bfloat162 a45;
-    __ppu_bfloat162 a67;
+    __nv_bfloat162 a01;
+    __nv_bfloat162 a23;
+    __nv_bfloat162 a45;
+    __nv_bfloat162 a67;
 };
 
 template<typename Tensor0, typename Tensor1>
@@ -64,10 +64,10 @@ __device__ __forceinline__ void fp8_to_bf16(Tensor0 src, Tensor1 dst, float scal
 #if ACOMPUTE_VERSION == 10000
     Tensor src_32b = recast<uint32_t>(src);
     Tensor dst_64b = recast<uint2>(dst);
-    Tensor dst_bf16x2 = recast<__ppu_bfloat162>(dst);
-    __ppu_bfloat162 scale_bf16x2 = FLASH_MLA_FLOAT2BF162_RN(scale);
-    __ppu_bfloat162 dob = FLASH_MLA_FLOAT2BF162_RN(2.0);
-    __ppu_bfloat162 eps = FLASH_MLA_FLOAT2BF162_RN(-0.015625);
+    Tensor dst_bf16x2 = recast<__nv_bfloat162>(dst);
+    __nv_bfloat162 scale_bf16x2 = FLASH_MLA_FLOAT2BF162_RN(scale);
+    __nv_bfloat162 dob = FLASH_MLA_FLOAT2BF162_RN(2.0);
+    __nv_bfloat162 eps = FLASH_MLA_FLOAT2BF162_RN(-0.015625);
     #pragma unroll
     for (int m = 0; m < size(src_32b); ++m) {
         uint32_t m0 = src_32b[m] & 0x00070007;
@@ -78,8 +78,8 @@ __device__ __forceinline__ void fp8_to_bf16(Tensor0 src, Tensor1 dst, float scal
         uint32_t e1 = (src_32b[m] & 0x78007800) >> 4;
         dst_64b[m].x |= e0 + 0x3C003C00U;
         dst_64b[m].y |= e1 + 0x3C003C00U;
-        __ppu_bfloat162 y0 = __hfma2(dst_bf16x2[m*2 + 0], dob, eps);
-        __ppu_bfloat162 y1 = __hfma2(dst_bf16x2[m*2 + 1], dob, eps);
+        __nv_bfloat162 y0 = __hfma2(dst_bf16x2[m*2 + 0], dob, eps);
+        __nv_bfloat162 y1 = __hfma2(dst_bf16x2[m*2 + 1], dob, eps);
         dst_bf16x2[m*2 + 0] = __hmin2(y0, dst_bf16x2[m*2 + 0]);
         dst_bf16x2[m*2 + 1] = __hmin2(y1, dst_bf16x2[m*2 + 1]);
         dst_bf16x2[m*2 + 0] = __hmul2(dst_bf16x2[m*2 + 0], scale_bf16x2);
@@ -95,7 +95,7 @@ __device__ __forceinline__ void fp8_to_bf16(Tensor0 src, Tensor1 dst, float scal
 #else
     auto dstv = recast<bf16x8>(dst);
     auto srcv = recast<fp8x8>(src);
-    __ppu_bfloat162 scale_bf162 = FLASH_MLA_FLOAT2BF162_RN(scale);
+    __nv_bfloat162 scale_bf162 = FLASH_MLA_FLOAT2BF162_RN(scale);
 
     #define DEQUANT_FP8x4(OUTPUT_BF16_LO, OUTPUT_BF16_HI, FP8x4) \
     { \
@@ -119,8 +119,8 @@ __device__ __forceinline__ void fp8_to_bf16(Tensor0 src, Tensor1 dst, float scal
 template<typename Tensor0, typename Tensor1>
 __device__ __forceinline__ void int8_to_bf16(Tensor0 src, Tensor1 dst, float scale) {
     auto words = recast<uint32_t>(src);
-    auto output = recast<__ppu_bfloat162>(dst);
-    const __ppu_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
+    auto output = recast<__nv_bfloat162>(dst);
+    const __nv_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
 #if ACOMPUTE_VERSION == 10000
     #pragma unroll
     for (int i = 0; i < size(words); ++i) {
@@ -133,12 +133,12 @@ __device__ __forceinline__ void int8_to_bf16(Tensor0 src, Tensor1 dst, float sca
         const uint32_t value23 = packed23 & 0xff7fff7fu;
         const uint32_t bias01 = (packed01 & 0x00800080u) | 0x43004300u;
         const uint32_t bias23 = (packed23 & 0x00800080u) | 0x43004300u;
-        const __ppu_bfloat162 pair01 = __hsub2(
-            *reinterpret_cast<const __ppu_bfloat162*>(&value01),
-            *reinterpret_cast<const __ppu_bfloat162*>(&bias01));
-        const __ppu_bfloat162 pair23 = __hsub2(
-            *reinterpret_cast<const __ppu_bfloat162*>(&value23),
-            *reinterpret_cast<const __ppu_bfloat162*>(&bias23));
+        const __nv_bfloat162 pair01 = __hsub2(
+            *reinterpret_cast<const __nv_bfloat162*>(&value01),
+            *reinterpret_cast<const __nv_bfloat162*>(&bias01));
+        const __nv_bfloat162 pair23 = __hsub2(
+            *reinterpret_cast<const __nv_bfloat162*>(&value23),
+            *reinterpret_cast<const __nv_bfloat162*>(&bias23));
         output[2 * i] = __hmul2(pair01, scale2);
         output[2 * i + 1] = __hmul2(pair23, scale2);
     }
@@ -149,7 +149,7 @@ __device__ __forceinline__ void int8_to_bf16(Tensor0 src, Tensor1 dst, float sca
         typename Converter::source_type input;
         *reinterpret_cast<uint32_t*>(&input) = words[i];
         const auto values = Converter::convert(input);
-        const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&values);
+        const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&values);
         output[2 * i] = __hmul2(pairs[0], scale2);
         output[2 * i + 1] = __hmul2(pairs[1], scale2);
     }
@@ -159,7 +159,7 @@ __device__ __forceinline__ void int8_to_bf16(Tensor0 src, Tensor1 dst, float sca
 template<typename Tensor0, typename Tensor1>
 __device__ __forceinline__ void int8_to_bf16_fp32_scale(Tensor0 src, Tensor1 dst, float scale) {
     auto values = recast<int8_t>(src);
-    auto output = recast<__ppu_bfloat162>(dst);
+    auto output = recast<__nv_bfloat162>(dst);
     #pragma unroll
     for (int i = 0; i < size(output); ++i) {
         const float lo = float(values[2 * i]) * scale;
@@ -229,7 +229,7 @@ __device__ __forceinline__ float fp4_scale_to_float(uint8_t code) {
         return __uint_as_float(__float_as_uint(value) | ((uint32_t(code) & 0x80u) << 24));
     }
 #endif
-    __hg_fp8_e4m3 scale;
+    __nv_fp8_e4m3 scale;
     scale.__x = code;
     return float(scale);
 }
@@ -237,8 +237,8 @@ __device__ __forceinline__ float fp4_scale_to_float(uint8_t code) {
 template <bool RegisterDecode, bool FloatKV, bool UsePackedFp4Selectors = false, typename Tensor0>
 __device__ __forceinline__ void fp4x16_to_bf16(
         uint64_t packed, Tensor0 dst, float scale, const uint32_t* lut) {
-    auto dst_bf16x2 = recast<__ppu_bfloat162>(dst);
-    __ppu_bfloat162 scale_bf16x2 = FLASH_MLA_FLOAT2BF162_RN(scale);
+    auto dst_bf16x2 = recast<__nv_bfloat162>(dst);
+    __nv_bfloat162 scale_bf16x2 = FLASH_MLA_FLOAT2BF162_RN(scale);
     if constexpr (RegisterDecode) {
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
@@ -253,16 +253,16 @@ __device__ __forceinline__ void fp4x16_to_bf16(
                 const auto converted = Converter::convert(input);
                 __builtin_memcpy(&values, &converted, sizeof(values));
             }
-            dst_bf16x2[half * 4 + 0] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.x), scale_bf16x2);
-            dst_bf16x2[half * 4 + 1] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.y), scale_bf16x2);
-            dst_bf16x2[half * 4 + 2] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.z), scale_bf16x2);
-            dst_bf16x2[half * 4 + 3] = __hmul2(*reinterpret_cast<const __ppu_bfloat162*>(&values.w), scale_bf16x2);
+            dst_bf16x2[half * 4 + 0] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.x), scale_bf16x2);
+            dst_bf16x2[half * 4 + 1] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.y), scale_bf16x2);
+            dst_bf16x2[half * 4 + 2] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.z), scale_bf16x2);
+            dst_bf16x2[half * 4 + 3] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.w), scale_bf16x2);
         }
     } else {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             uint32_t values = lut[uint8_t(packed >> (i * 8)) * kFp4LutReplicas];
-            dst_bf16x2[i] = __hmul2(*reinterpret_cast<__ppu_bfloat162*>(&values), scale_bf16x2);
+            dst_bf16x2[i] = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&values), scale_bf16x2);
         }
     }
 }

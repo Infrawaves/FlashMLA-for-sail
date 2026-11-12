@@ -33,7 +33,7 @@ __forceinline__ __device__ void store_bf16(uint8_t* out, int64_t element_offset,
 }
 
 #if ACOMPUTE_VERSION >= 10500
-__forceinline__ __device__ void store_bf16(__ppu_bfloat162* out, int pair_offset, float2 value) {
+__forceinline__ __device__ void store_bf16(__nv_bfloat162* out, int pair_offset, float2 value) {
     value.x = value.x == value.x ? value.x : 0.f;
     value.y = value.y == value.y ? value.y : 0.f;
     out[pair_offset] = FLASH_MLA_FLOAT22BF162_RN(value);

@@ -17,8 +17,8 @@
 #include <cctype>
 #include <cstdlib>
 #include <type_traits>
-#include <hggc_runtime.h>
-#include <hggc_pipeline.h>
+#include <cuda_runtime.h>
+#include <cuda_pipeline.h>
 
 #include <cute/tensor.hpp>
 #include <cutlass/cutlass.h>
@@ -3795,7 +3795,7 @@ __forceinline__ __device__ void hs64_store_v41_fp8_from_stage(
             // (eliminates v.pcnvt FP8->FP16 latency while staying bit-exact for scales <= 2^7).
             const uint32_t scale = valid ? (uint32_t(raw + 120u) << 7) : 0u;
             const uint32_t packed_scale = scale | (scale << 16);
-            const auto scale2 = *reinterpret_cast<const __ppu_bfloat162*>(&packed_scale);
+            const auto scale2 = *reinterpret_cast<const __nv_bfloat162*>(&packed_scale);
             const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
             uint32_t output_words[8];
             #pragma unroll
@@ -3805,10 +3805,10 @@ __forceinline__ __device__ void hs64_store_v41_fp8_from_stage(
                 const uint32_t hi_b = (w & 0x80808080u) | ((w >> 4) & 0x07070707u);
                 const uint32_t u0 = __byte_perm(lo_b, hi_b, 0x5140u);
                 const uint32_t u1 = __byte_perm(lo_b, hi_b, 0x7362u);
-                const __ppu_bfloat162 r0 = __hmul2(
-                    *reinterpret_cast<const __ppu_bfloat162*>(&u0), scale2);
-                const __ppu_bfloat162 r1 = __hmul2(
-                    *reinterpret_cast<const __ppu_bfloat162*>(&u1), scale2);
+                const __nv_bfloat162 r0 = __hmul2(
+                    *reinterpret_cast<const __nv_bfloat162*>(&u0), scale2);
+                const __nv_bfloat162 r1 = __hmul2(
+                    *reinterpret_cast<const __nv_bfloat162*>(&u1), scale2);
                 output_words[i * 2] = *reinterpret_cast<const uint32_t*>(&r0);
                 output_words[i * 2 + 1] = *reinterpret_cast<const uint32_t*>(&r1);
             }
@@ -3828,7 +3828,7 @@ __forceinline__ __device__ void hs64_store_v41_fp8_from_stage(
         const auto scale2 = [&] {
             if constexpr (Scale == Hs64Fp8Scale::BF16) {
                 if (valid && raw != 0xffu)
-                    return __bfloat162bfloat162(static_cast<__ppu_bfloat16>(e8m0));
+                    return __bfloat162bfloat162(static_cast<__nv_bfloat16>(e8m0));
             }
             return FLASH_MLA_FLOAT2BF162_RN(valid ? float(e8m0) : 0.0f);
         }();
@@ -3836,12 +3836,12 @@ __forceinline__ __device__ void hs64_store_v41_fp8_from_stage(
         uint32_t output_words[8];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const __hg_fp8x4_e4m3 vals4 =
-                *reinterpret_cast<const __hg_fp8x4_e4m3*>(&words[i]);
+            const __nv_fp8x4_e4m3 vals4 =
+                *reinterpret_cast<const __nv_fp8x4_e4m3*>(&words[i]);
             const float4 vals = (float4)vals4;
-            const __ppu_bfloat162 lo = __hmul2(
+            const __nv_bfloat162 lo = __hmul2(
                 FLASH_MLA_FLOAT22BF162_RN({vals.x, vals.y}), scale2);
-            const __ppu_bfloat162 hi = __hmul2(
+            const __nv_bfloat162 hi = __hmul2(
                 FLASH_MLA_FLOAT22BF162_RN({vals.z, vals.w}), scale2);
             output_words[i * 2] = *reinterpret_cast<const uint32_t*>(&lo);
             output_words[i * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
@@ -4049,11 +4049,11 @@ __forceinline__ __device__ void hs64_store_v41_fp4_tile(
     } else {
         float scale = 0.0f;
         if (valid) {
-            const __hg_fp8_e4m3 e4m3 =
-                *reinterpret_cast<const __hg_fp8_e4m3*>(&scale_raw);
+            const __nv_fp8_e4m3 e4m3 =
+                *reinterpret_cast<const __nv_fp8_e4m3*>(&scale_raw);
             scale = float(e4m3);
         }
-        const __ppu_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
+        const __nv_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
         uint32_t output_words[8];
         const uint32_t words[2] = {uint32_t(packed), uint32_t(packed >> 32)};
         #pragma unroll
@@ -4063,8 +4063,8 @@ __forceinline__ __device__ void hs64_store_v41_fp4_tile(
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t values = decoded[i];
-                const __ppu_bfloat162 scaled = __hmul2(
-                    *reinterpret_cast<const __ppu_bfloat162*>(&values), scale2);
+                const __nv_bfloat162 scaled = __hmul2(
+                    *reinterpret_cast<const __nv_bfloat162*>(&values), scale2);
                 output_words[half * 4 + i] = *reinterpret_cast<const uint32_t*>(&scaled);
             }
         }
@@ -8010,7 +8010,7 @@ flash_sparse_prefill_fwd_hs64(__grid_constant__ const SparsePrefillParams params
 }
 
 template<typename T, bool AllowExtra>
-static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStream_t stream) {
+static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, cudaStream_t stream) {
     static_assert(T::kBlockM == 64 && T::kBlockN == 64);
     static_assert(T::kUsePv2x4,
                   "HS64 instances use the shared PV 2x4 layout");
@@ -8044,8 +8044,8 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
         std::max(sizeof(typename T::SharedMemoryPlan),
                  sizeof(typename T::SharedMemoryOutPut));
 
-    hggcFuncSetAttribute(
-        mla_kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+    cudaFuncSetAttribute(
+        mla_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
 
     const int grid_rows = kPackedMain<T> == 0 && !kV40CompleteQueries<T> ? params.num_sm_parts :
         (kWorklist<T> == Hs64Worklist::Single ? params.b : std::min(39, params.b));
@@ -8053,8 +8053,8 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
                     params.ngroups / T::kBlockM, grid_rows);
 
     int ctas_per_sm = 0;
-    const hggcError occupancy_status =
-        hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+    const cudaError occupancy_status =
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
             &ctas_per_sm, mla_kernel, T::NUM_THREADS, smem_size);
     (void)occupancy_status;
 
@@ -8070,8 +8070,8 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
                    int(kV40CompleteQueries<T>), int(kWorklist<T>));
         }
 
-        hggcFuncAttributes attr;
-        hggcFuncGetAttributes(&attr, mla_kernel);
+        cudaFuncAttributes attr;
+        cudaFuncGetAttributes(&attr, mla_kernel);
         int sm_count = get_num_sm(get_current_device());
         if (sm_count == 64) {
             sm_count = 20;
@@ -8089,11 +8089,11 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
                    float(sm_count * ctas_per_sm), T::kArch);
     }
 
-    hggcLaunchAttribute kernel_attributes[1];
+    cudaLaunchAttribute kernel_attributes[1];
     kernel_attributes[0].id =
-        hggcLaunchAttributeProgrammaticStreamSerialization;
+        cudaLaunchAttributeProgrammaticStreamSerialization;
     kernel_attributes[0].val.programmaticStreamSerializationAllowed = 1;
-    hggcLaunchConfig_t kernel_config = {
+    cudaLaunchConfig_t kernel_config = {
         grid,
         dim3(T::NUM_THREADS, 1, 1),
         smem_size,
@@ -8101,7 +8101,7 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
         kernel_attributes,
         1
     };
-    hggcLaunchKernelEx(&kernel_config, mla_kernel, params);
+    cudaLaunchKernelEx(&kernel_config, mla_kernel, params);
     CHECK_CUDA_KERNEL_LAUNCH();
 
     if constexpr (kPackedMain<T> == 0 && !kV40CompleteQueries<T>)
@@ -8110,7 +8110,7 @@ static void launch_flash_sparse_decode_wg_hs64(Flash_fwd_params &params, hggcStr
 
 template<int HeadDim, bool AllowExtra = true, int Arch = 89,
          bool IsV41FP8 = false, bool IsExtraFP4 = false>
-static void run_flash_sparse_decode_wg_kernel_hs64_hdim(Flash_fwd_params &params, hggcStream_t stream) {
+static void run_flash_sparse_decode_wg_kernel_hs64_hdim(Flash_fwd_params &params, cudaStream_t stream) {
     static_assert(HeadDim == 512 || HeadDim == 576);
     using T = Hs64Traits<HeadDim, AllowExtra, Arch, IsV41FP8, IsExtraFP4>;
     launch_flash_sparse_decode_wg_hs64<T, AllowExtra>(params, stream);
@@ -8119,7 +8119,7 @@ static void run_flash_sparse_decode_wg_kernel_hs64_hdim(Flash_fwd_params &params
 template<int Arch>
 static void run_flash_sparse_decode_wg_kernel_hs64_arch(
     Flash_fwd_params &params,
-    hggcStream_t stream)
+    cudaStream_t stream)
 {
     FLASH_ASSERT(params.ngroups % 128 == 64);
     // Without per-batch lengths or extra KV, 128-aligned topk makes every
@@ -8159,8 +8159,8 @@ static void launch_sparse_prefill_hs64(SparsePrefillParams &params) {
     constexpr size_t smem_size =
         std::max(sizeof(typename T::SharedMemoryPlan),
                  sizeof(typename T::SharedMemoryOutPut));
-    hggcFuncSetAttribute(
-        kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+    cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
     int grid_q = kHs64PrefillGroupedQueries<T>
         ? cute::ceil_div(params.s_q, kHs64PrefillQueriesPerCta)
         : params.s_q;
@@ -8187,8 +8187,8 @@ static void launch_sparse_prefill_hs64_four_queries(SparsePrefillParams &params)
     constexpr size_t smem_size =
         std::max(sizeof(typename T::SharedMemoryPlan),
                  sizeof(typename T::SharedMemoryOutPut));
-    hggcFuncSetAttribute(
-        kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+    cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
     const int sm_count = get_num_sm(get_current_device());
     const int64_t four_query_grid = (static_cast<int64_t>(params.s_q) + 3) / 4;
     const int grid_q = static_cast<int>(std::min(

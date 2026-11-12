@@ -104,8 +104,8 @@ def get_target_arches():
 
 target_arches = get_target_arches()
 arch_flags = {
-    "ppu_10": "-arch=ppu_10",
-    "ppu_15": "-arch=ppu_15",
+    "ppu_10": "-gencode=arch=compute_80,code=sm_80",
+    "ppu_15": "-gencode=arch=compute_89,code=sm_89",
 }
 cc_flag = [arch_flags[arch] for arch in target_arches]
 
@@ -116,7 +116,7 @@ ext_modules.append(
     CUDAExtension(
         name="flash_mla_cuda",
         sources=get_sources(),
-        libraries=['hggc'],
+        libraries=['cuda'],
         extra_compile_args={
             "cxx": cxx_args + get_features_args(),
             "nvcc": append_hgcc_threads(

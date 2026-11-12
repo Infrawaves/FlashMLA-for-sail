@@ -41,7 +41,7 @@ __device__ __forceinline__ cute::uint128_t load_projected_q16(const void* source
     auto* words = reinterpret_cast<uint32_t*>(&packed);
     CUTE_UNROLL
     for (int i = 0; i < 4; ++i) {
-        const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(i < 2 ? &first : &second);
+        const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(i < 2 ? &first : &second);
         const float2 lower = __bfloat1622float2(pairs[(i & 1) * 2]);
         const float2 upper = __bfloat1622float2(pairs[(i & 1) * 2 + 1]);
         const int high = __ppu_f322e4m3_rtte(upper.x, upper.y, 0, 0);
@@ -87,9 +87,9 @@ __device__ __forceinline__ void prepare_q(const Params& p, int token, int group,
                         const int pair = (dim + j - 448) / 2;
                         float2 x{float(half[j & 7]), float(half[(j & 7) + 1])};
                         x = rotate(x, rope[pair], rope[32 + pair]);
-                        const __ppu_bfloat162 bf = __floats2bfloat162_rn(x.x, x.y);
+                        const __nv_bfloat162 bf = __floats2bfloat162_rn(x.x, x.y);
                         pairs[j / 2] = flashmla::sparse_native_fp8::pack_e4m3_pair(
-                            *reinterpret_cast<const __ppu_bfloat162_raw*>(&bf));
+                            *reinterpret_cast<const __nv_bfloat162_raw*>(&bf));
                     }
                 }
                 *reinterpret_cast<cute::uint128_t*>(&sq(head, dim)) = packed;
@@ -1202,9 +1202,9 @@ __device__ __forceinline__ void prepare_q_unit_compact(const Params& p, int toke
                 const int pair = (dim + j - 448) / 2;
                 float2 x{float(half[j & 7]), float(half[(j & 7) + 1])};
                 x = rotate(x, rope[pair], rope[32 + pair]);
-                const __ppu_bfloat162 bf = __floats2bfloat162_rn(x.x, x.y);
+                const __nv_bfloat162 bf = __floats2bfloat162_rn(x.x, x.y);
                 pairs[j / 2] = flashmla::sparse_native_fp8::pack_e4m3_pair(
-                    *reinterpret_cast<const __ppu_bfloat162_raw*>(&bf));
+                    *reinterpret_cast<const __nv_bfloat162_raw*>(&bf));
             }
         }
         *reinterpret_cast<cute::uint128_t*>(&sq(head, dim)) = packed;
@@ -2911,7 +2911,7 @@ void launch_native_fp8(const Params& p) {
         // Keep the 32-head tile for the original packed-output specialization.
         constexpr int heads_per_cta = Channelwise ? 16 : 32;
         auto kernel = mega_fp8_compact_std_kernel<Channelwise, heads_per_cta>;
-        C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, CompactShared));
+        C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, CompactShared));
         kernel<<<int64_t(p.s_q) * (p.h_q / heads_per_cta), Threads, CompactShared, p.stream>>>(p, width / 64);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
@@ -2926,7 +2926,7 @@ void launch_native_fp8(const Params& p) {
                                     : mega_fp8_decode_kernel<false, true, true, true>;
             // The scheduled epilogue transposes the completed FP32 output in the retired KV arena.
             const int shared = scheduled ? 64 * 512 * sizeof(float) : ThreeStageShared;
-            C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
             kernel<<<p.s_q, Threads, shared, p.stream>>>(p, width / 64, nullptr);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
@@ -2935,7 +2935,7 @@ void launch_native_fp8(const Params& p) {
     auto kernel = p.enable_q_norm
         ? (flat ? mega_fp8_decode_kernel<true, true, Channelwise> : mega_fp8_decode_kernel<true, false, Channelwise>)
         : (flat ? mega_fp8_decode_kernel<false, true, Channelwise> : mega_fp8_decode_kernel<false, false, Channelwise>);
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared));
     kernel<<<int64_t(p.s_q) * (p.h_q / 64), Threads, Shared, p.stream>>>(p, width / 64, nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -2995,7 +2995,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
                                          ProbabilityLayout::Interleaved, false, true>;
         }
         const int shared = wide ? WideVerifyShared : Shared;
-        C10_CUDA_CHECK(hggcFuncSetAttribute(fused, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
+        C10_CUDA_CHECK(cudaFuncSetAttribute(fused, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
         fused<<<p.s_q, wide ? 512 : Threads, shared, p.stream>>>(p, width / (wide ? 128 : 64), rows);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
@@ -3029,7 +3029,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
                     false, false, false, false, false, false, WideStageRotation::None,
                     0, true, false, 0, true, true>;
         }
-        C10_CUDA_CHECK(hggcFuncSetAttribute(wide, hggcFuncAttributeMaxDynamicSharedMemorySize, WideVerifyShared));
+        C10_CUDA_CHECK(cudaFuncSetAttribute(wide, cudaFuncAttributeMaxDynamicSharedMemorySize, WideVerifyShared));
         wide<<<p.s_q, 512, WideVerifyShared, p.stream>>>(prepared, width / 128, rows);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
@@ -3085,7 +3085,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
                     PVWarpRotation::LaunchGroup, false, true, 2, true>;
         }
         constexpr int main_shared = CompactVerifyShared;
-        C10_CUDA_CHECK(hggcFuncSetAttribute(main, hggcFuncAttributeMaxDynamicSharedMemorySize, main_shared));
+        C10_CUDA_CHECK(cudaFuncSetAttribute(main, cudaFuncAttributeMaxDynamicSharedMemorySize, main_shared));
         main<<<p.s_q, Threads, main_shared, p.stream>>>(prepared, width / 64, nullptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         // Scan more rows per CTA as the verify grid grows. Keep enough
@@ -3100,7 +3100,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
             retry = retry_half_pv_rows<false, 8>;
             rows_per_block = 8;
         }
-        C10_CUDA_CHECK(hggcFuncSetAttribute(retry, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
+        C10_CUDA_CHECK(cudaFuncSetAttribute(retry, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared));
         retry<<<p.s_q / rows_per_block, Threads, Shared, p.stream>>>(prepared, width / 64);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
@@ -3112,7 +3112,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
         if ((p.s_q == 64 || p.s_q == 128) && guarded_probability_margin() == 4 && half_pv_enabled(true)) {
             auto window = p.s_q == 64 ? verify_swa128<true, false, false, true, 8>
                                       : verify_swa128<true, false, false, true>;
-            C10_CUDA_CHECK(hggcFuncSetAttribute(window, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(window, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared));
             window<<<p.s_q, Threads, Shared, p.stream>>>(prepared);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
@@ -3124,10 +3124,10 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
             constexpr int Arena = 80 * 1024;
             auto window = p.s_q == 1024 ? verify_swa128<true, false, true, false, 16, true>
                 : p.s_q > 1024 ? verify_swa128<true, false, true> : verify_swa128<true>;
-            C10_CUDA_CHECK(hggcFuncSetAttribute(window, hggcFuncAttributeMaxDynamicSharedMemorySize, Arena));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(window, cudaFuncAttributeMaxDynamicSharedMemorySize, Arena));
             window<<<p.s_q, Threads, Arena, p.stream>>>(prepared);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
-            C10_CUDA_CHECK(hggcFuncSetAttribute(retry_half_pv_rows<true>, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(retry_half_pv_rows<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared));
             retry_half_pv_rows<true><<<p.s_q / 4, Threads, Shared, p.stream>>>(prepared, width / 64);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
@@ -3135,7 +3135,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
         const bool split_heads = p.s_q >= 512;
         auto window = split_heads ? verify_swa128<false, true> : verify_swa128<false>;
         const int arena = split_heads ? 80 * 1024 : Shared;
-        C10_CUDA_CHECK(hggcFuncSetAttribute(window, hggcFuncAttributeMaxDynamicSharedMemorySize, arena));
+        C10_CUDA_CHECK(cudaFuncSetAttribute(window, cudaFuncAttributeMaxDynamicSharedMemorySize, arena));
         window<<<p.s_q, Threads, arena, p.stream>>>(prepared);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
@@ -3179,7 +3179,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
             ? mega_fp8_decode_kernel<false, true, true, true, true, true>
             : mega_fp8_decode_kernel<false, true, true, true, true>;
     }
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
     kernel<<<p.s_q, Threads, shared, p.stream>>>(prepared, width / 64, nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

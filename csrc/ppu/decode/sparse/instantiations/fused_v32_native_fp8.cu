@@ -21,7 +21,7 @@ using flashmla::sparse_native_fp8::pack_v32_bf16_16;
 
 // Round-nearest BF16 pair as a single 32-bit word (low half = v.x).
 __device__ __forceinline__ uint32_t pack_bf16_pair(float2 v) {
-    const __ppu_bfloat162 bf = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 bf = __floats2bfloat162_rn(v.x, v.y);
     return *reinterpret_cast<const uint32_t*>(&bf);
 }
 
@@ -67,7 +67,7 @@ template<bool HalfProduct>
 __device__ __forceinline__ cute::uint128_t pack_v32_nope_16(cute::uint128_t loaded, float scale) {
     if constexpr (HalfProduct) {
         const auto multiplier = __floats2half2_rn(scale, scale);
-        const auto* src = reinterpret_cast<const __hg_fp8x2_e4m3*>(&loaded);
+        const auto* src = reinterpret_cast<const __nv_fp8x2_e4m3*>(&loaded);
         cute::uint128_t result;
         auto* dst = reinterpret_cast<uint32_t*>(&result);
         CUTE_UNROLL
@@ -77,12 +77,12 @@ __device__ __forceinline__ cute::uint128_t pack_v32_nope_16(cute::uint128_t load
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
             dst[i] = __ppu_f162e4m3_rtte(low, __ppu_f162e4m3_rtte(high, 0, 0), 0);
 #else
-            dst[i] = __hg_fp8x2_e4m3(low).__x | (uint32_t(__hg_fp8x2_e4m3(high).__x) << 16);
+            dst[i] = __nv_fp8x2_e4m3(low).__x | (uint32_t(__nv_fp8x2_e4m3(high).__x) << 16);
 #endif
         }
         return result;
     }
-    const auto* values = reinterpret_cast<const __hg_fp8x4_e4m3*>(&loaded);
+    const auto* values = reinterpret_cast<const __nv_fp8x4_e4m3*>(&loaded);
     cute::uint128_t packed;
     auto* words = reinterpret_cast<uint32_t*>(&packed);
     CUTE_UNROLL
@@ -912,7 +912,7 @@ void run_fused_v32_fp8(
     auto kernel = h8 ? v32_fp8_compact_kernel<16, 8> : v32_fp8_compact_kernel<64>;
     if (p.output_format == OutputFormat::BF16)
         kernel = splits > 1 ? v32_fp8_bf16_split_kernel : v32_fp8_bf16_output_kernel;
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
     CompactV32Params args{{p, split, v32_kv_unit_mode(p), qbf}};
     // An empty cache masks every row. Give predicated copies a valid,
     // aligned source address even when the cache has no backing storage.
@@ -981,7 +981,7 @@ bool try_v32_shared_decode(const flashmla::sparse_native_fp8::AttentionParams& p
 
     auto kernel = v32_fp8_compact_kernel<64>;
     // Keep the same per-function limit as fused launches on other streams.
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize,
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
         v32_shared_bytes<64>()));
     kernel<<<dim3(params.queries, 1), Threads, V32RawShared, params.stream>>>(rp);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1000,7 +1000,7 @@ static void launch_fused_v32_wide(const Params& p, bool qbf) {
         ? resident_wide_scan_kernel<false, V32Params, WideFusedPolicy<true>>()
         : resident_wide_scan_kernel<false, V32Params, WideFusedPolicy<false>>();
     const auto mode = aiu_q ? flashmla_fp8_std::WideQ::Aiu : flashmla_fp8_std::WideQ::E4M3;
-    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, WideShared));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, WideShared));
     kernel<<<dim3(p.s_q * (p.h_q / 64)), 256, WideShared, p.stream>>>(
         V32Params{p, SplitKVParams{}, 0, qbf}, static_cast<const E4M3*>(p.kv), p.indices,
         static_cast<cutlass::bfloat16_t*>(nullptr),

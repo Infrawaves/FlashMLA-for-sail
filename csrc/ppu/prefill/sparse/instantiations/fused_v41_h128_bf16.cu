@@ -1,4 +1,4 @@
-#include <hggc.h>
+#include <cuda.h>
 #include <algorithm>
 #include <type_traits>
 
@@ -158,8 +158,8 @@ void run_fused_norm_rope_attn_rope_cast_prefill_h128_impl(const Params& p) {
     // before selecting the unmasked body.
     if (p.topk >= 4 * (2 * T::kBlockN))
         kernel = &::flash_sparse_prefill_fwd_wg_kernel<T, true, true, FusedH128Params<PerTokenScale>>;
-    C10_CUDA_CHECK(hggcFuncSetAttribute(
-        kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     kernel<<<dim3(p.s_q, 1, 1), T::NUM_THREADS, bytes, p.stream>>>(params);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
