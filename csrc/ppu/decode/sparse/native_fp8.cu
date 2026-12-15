@@ -2,6 +2,7 @@
 // Standard CTA and warp-specialized kernels share this translation unit.
 
 #include "ppu/sparse_native_fp8_attention.cuh"
+#include "ppu/sparse_native_fp8_ws_n128.cuh"
 
 // Launch declarations for the kernels below.
 void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionParams &params);
@@ -854,23 +855,19 @@ void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionPar
     if (params.dim == 576 && params.heads == 96 && !params.qbf && !params.extra &&
         params.splits == 1 && params.width == flashmla::sparse_native_fp8::MaxTopk &&
         params.queries >= 2 * params.compute_units) {
-#if FLASHMLA_H96_CONSUMER_GATHER & 1
-        // Keep the three-stage early-gather consumer-prefetch schedule across all
-        // KV pool sizes, switching only GatherLanes (4 vs 8) for streaming pools.
         const bool streaming_pool = params.cache_bytes <= 0 ||
             int64_t(params.kvrows) * params.dim >
                 int64_t(FLASHMLA_H96_WS_WIDE_L2_MULT) * params.cache_bytes;
-        if (streaming_pool)
-            launch_attention<576, FLASHMLA_CG_STAGES, 32, 1, false, 14, false, false, 8, true, true>(params);
-        else
-            launch_attention<576, FLASHMLA_CG_STAGES, 32, 1, false, 14, false, false, 4, true, true>(params);
-        return;
-#else
-        if (prefer_narrow_consumer_gather(params)) {
-            launch_attention<576, 3, 32, 1, false, 14, false, false, 4, true>(params);
+        namespace n128 = flashmla::sparse_native_fp8::ws_n128;
+        constexpr int BM = 48, Prefix = 14, KSlots = 4;
+        const auto *dev = flashmla::sparse_native_fp8::device_properties();
+        if (dev && dev->shared_bytes >= n128::smem_bytes<BM, Prefix>() && dev->max_threads >= n128::Threads) {
+            if (streaming_pool)
+                n128::launch_ws_n128<BM, Prefix, KSlots, 8>(params);
+            else
+                n128::launch_ws_n128<BM, Prefix, KSlots, 4>(params);
             return;
         }
-#endif
     }
 #if FLASHMLA_H96_CONSUMER_GATHER & 2
     // BF16 Q takes the wide-gather paired-V route below; give it the same

@@ -1843,29 +1843,26 @@ constexpr int DbgSkip = FLASHMLA_DBG_SKIP;
 #ifndef FLASHMLA_ASYNC_INPUTS
 #define FLASHMLA_ASYNC_INPUTS 3
 #endif
-// H96/D576 unsplit 2048-wide lists: the consumer issues the KV gathers.
-// Bit 0: E4M3 Q. Bit 1: BF16 Q (opt-in).
 #ifndef FLASHMLA_H96_CONSUMER_GATHER
 #define FLASHMLA_H96_CONSUMER_GATHER 1
-#endif
-// KV stages of the H96 E4M3 consumer-gather path: 2 issues KV(t+2) in the middle
-// of PV(t); 3 issues it at the start of tile t into the slot PV(t-1) released.
-#ifndef FLASHMLA_CG_STAGES
-#define FLASHMLA_CG_STAGES 3
 #endif
 // ---- timeline tracing for WS (see flashmla::sparse_native_fp8::trace) ----
 namespace trace_detail {
 #if FLASHMLA_TRACE
 static __constant__ flashmla::sparse_native_fp8::trace::Config cfg;
 #endif
-__device__ __forceinline__ unsigned *cta_base() {
+__device__ __forceinline__ unsigned *cta_base(unsigned wave = 0) {
 #if FLASHMLA_TRACE
     namespace T = flashmla::sparse_native_fp8::trace;
     const T::Config c = cfg;
     const unsigned b = blockIdx.x;
-    if (!c.buf || (b & ((1u << c.shift) - 1u)) || (b >> c.shift) >= unsigned(c.max_ctas))
+    if (!c.buf || (b & ((1u << c.shift) - 1u)))
         return nullptr;
-    return c.buf + size_t(b >> c.shift) * T::CtaSlots;
+    const size_t sampled = ((gridDim.x - 1u) >> c.shift) + 1u;
+    const size_t slot = wave * sampled + (b >> c.shift);
+    if (slot >= unsigned(c.max_ctas))
+        return nullptr;
+    return c.buf + slot * T::CtaSlots;
 #else
     return nullptr;
 #endif
