@@ -277,15 +277,23 @@ __device__ __forceinline__ void produce(
             }
         }
         trace_detail::mark<6, 2>(tr, t + 1);
+        float lmax[RowGroups];
         CUTE_UNROLL
         for (int j = 0; j < RowGroups; ++j) {
             const int e = (j >> 1) * 8 + (j & 1) * 2;
-            float mx = fmaxf(Neg, fmaxf(fmaxf(scores(e), scores(e + 1)),
-                                      fmaxf(scores(e + 4), scores(e + 5))));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
-            if ((lane & 3) == 0)
-                tile_pmax[wn * PmaxStride + j * 8 + mi] = mx;
+            lmax[j] = fmaxf(Neg, fmaxf(fmaxf(scores(e), scores(e + 1)),
+                                       fmaxf(scores(e + 4), scores(e + 5))));
+        }
+        CUTE_UNROLL
+        for (int j = 0; j < RowGroups; ++j)
+            lmax[j] = fmaxf(lmax[j], __shfl_xor_sync(0xffffffff, lmax[j], 1));
+        CUTE_UNROLL
+        for (int j = 0; j < RowGroups; ++j)
+            lmax[j] = fmaxf(lmax[j], __shfl_xor_sync(0xffffffff, lmax[j], 2));
+        if ((lane & 3) == 0) {
+            CUTE_UNROLL
+            for (int j = 0; j < RowGroups; ++j)
+                tile_pmax[wn * PmaxStride + j * 8 + mi] = lmax[j];
         }
         trace_detail::mark<3, 2>(tr, t + 1);
         ws::producer_sync<G>();
@@ -307,7 +315,12 @@ __device__ __forceinline__ void produce(
         CUTE_UNROLL
         for (int j = 0; j < RowGroups; ++j) {
             const float next = fmaxf(running_max[j], ceilf(rmax[j] * scale));
-            alpha[j] = running_max[j] == Neg ? 1.f : exp2f(running_max[j] - next);
+            // Both running_max and next are integers after tile 0, so delta = next - running_max >= 0
+            // is a non-negative integer; 2^(-delta) can be constructed directly in the IEEE754 exponent
+            // without hitting the SFU.
+            const float delta = fminf(next - running_max[j], 127.f);
+            const unsigned exp_bits = (127u - unsigned(int(delta))) << 23;
+            alpha[j] = running_max[j] == Neg ? 1.f : __uint_as_float(exp_bits);
             running_max[j] = next;
         }
         if (wn == 0) {
@@ -380,7 +393,7 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
     const F8 *kv, int kvrows, int tiles, float outscale, int active, int gt, unsigned *tr,
     NextTask next) {
     constexpr int MR = BM / 16, RowGroups = BM / 8, VFragments = 4;
-    constexpr int VSlots = 4;
+    constexpr int VSlots = 2;
     const int lane = gt & 31, warp = COOP_UNIF(gt >> 5), mi = lane >> 2;
     KvGatherer<GatherLanes> gatherer(gt);
     if (tiles > 1) {
@@ -410,7 +423,7 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
         // follows every consumer warp's async wait for KV(t) in tile t-2.
         auto *kv_base = s.k + s.kv_slot(t) * BN * D;
         auto load_v_raw = [&](int k) {
-            const int v_slot = k % VSlots;
+            const int v_slot = k & 1;
             CUTE_UNROLL
             for (int n = 0; n < VFragments; n += 2)
                 StdPairedVLoad::load<BN, true>(raw_v[v_slot][n], raw_v[v_slot][n + 1],
@@ -432,9 +445,6 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
                 COOP_LDM(reinterpret_cast<uint32_t *>(&rp(0, m, k & 1)),
                     pt + (k >> 1) * BM * 4 + m * 64 + (k & 1) * 2, 1, 32);
         };
-        CUTE_UNROLL
-        for (int k = 0; k < VSlots; ++k)
-            load_v_raw(k);
         trace_detail::mark<0>(tr, t + 1);
         __ppu_barrier_sync(PReady + slot, Threads, 15u);
         trace_detail::mark<1>(tr, t + 1);
@@ -458,15 +468,18 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
             cp_async_fence();
             trace_detail::mark<5>(tr, t + 1);
         }
-        CUTE_UNROLL
-        for (int k = 0; k < 2; ++k) {
-            load_p(k);
-        }
+        float factors[RowGroups];
         if (t > 0) {
-            float factors[RowGroups];
             CUTE_UNROLL
             for (int j = 0; j < RowGroups; ++j)
                 factors[j] = s.alpha[slot * BM + j * 8 + mi];
+        }
+        CUTE_UNROLL
+        for (int k = 0; k < 2; ++k) {
+            load_p(k);
+            load_v_raw(k);
+        }
+        if (t > 0) {
             CUTE_UNROLL
             for (int e = 0; e < size(acc); ++e)
                 acc(e) *= factors[row_group(e)];
@@ -475,7 +488,9 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
         trace_detail::mark<2>(tr, t + 1);
         CUTE_UNROLL
         for (int k = 0; k < BN / 32; ++k) {
-            unpack_v(k % VSlots);
+            unpack_v(k & 1);
+            if (k + 2 < BN / 32)
+                load_v_raw(k + 2);
             gemm(mp, rp(_, _, k & 1), rv(_, _, 0), acc);
             if (k + 2 < BN / 32)
                 load_p(k + 2);
