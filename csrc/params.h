@@ -11,12 +11,15 @@
 
 #include <cuda_bf16.h>
 
+inline constexpr bool kDefaultV41FloatKv = false;
+
 struct Flash_fwd_params {
     using index_t = int64_t;
 
     int b, q_orig, seqlen_q, d, d_v;
     int h, h_q, h_h_k_ratio, ngroups;
     bool is_causal;
+    bool v41_float_kv = kDefaultV41FloatKv;
     float scale_softmax, scale_softmax_log2;
     int *__restrict__ cu_seqlens_k;
 
@@ -77,6 +80,7 @@ struct Flash_fwd_params {
     int64_t *__restrict__ hllm_block_table;
     void * workspace_ptr;
     size_t max_workspace_size;
+    index_t oaccum_head_stride;
 };
 
 using Flash_fwd_mla_params = Flash_fwd_params;

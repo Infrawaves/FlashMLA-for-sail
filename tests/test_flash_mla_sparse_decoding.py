@@ -139,7 +139,7 @@ def gen_testcase() -> List[RawTestParam]:
                                 num_runs=0)]
 
     # return first_case
-    return correctness_cases + corner_cases + performance_cases + gen_v41_testcase()
+    return correctness_cases + corner_cases + performance_cases + gen_v41_testcase() + gen_v41_h8_testcase()
 
 
 def gen_v41_testcase() -> List[RawTestParam]:
@@ -262,11 +262,47 @@ def gen_v41_testcase() -> List[RawTestParam]:
         ]
     ]
 
-    testcases = correctness_cases + corner_cases + partial_extra_block_cases + performance_cases + performance_cases_prefill_as_decode
+    fixed_small_batches = [
+        RawTestParam(
+            b, 64, sq, 1, 256, False, topk=128, d_qk=512, enable_attn_sink=False,
+            extra_s_k=4096, extra_topk=512, block_size=128, extra_block_size=64,
+            fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP8Sparse,
+            extra_fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP4Sparse,
+            check_correctness=True, num_runs=0, contiguous_inputs=True,
+        )
+        for b, sq in [(8, 2), (64, 1)]
+    ]
+    testcases = (
+        correctness_cases + corner_cases + partial_extra_block_cases
+        + performance_cases + performance_cases_prefill_as_decode + fixed_small_batches
+    )
     for idx, raw in enumerate(testcases):
         if raw.seed == -1:
             raw.seed = idx
     return testcases
+
+
+def gen_v41_h8_testcase() -> List[RawTestParam]:
+    if torch.cuda.get_device_capability() != (8, 9):
+        return []
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    logical_sm_count = 20 if "810E" in props.name else props.multi_processor_count
+    direct_min_rows = 2 * logical_sm_count
+    fixed = RawTestParam(
+        direct_min_rows, 8, 1, 1, 128, False, 128,
+        block_size=128, extra_s_k=512, extra_topk=512, extra_block_size=64,
+        d_qk=512, num_runs=0, seed=3260,
+        fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP8Sparse,
+        extra_fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP4Sparse,
+    )
+    return [
+        dataclasses.replace(fixed, b=direct_min_rows - 1, seed=3261),
+        fixed,
+        dataclasses.replace(fixed, b=logical_sm_count, s_q=2, seed=3262),
+        dataclasses.replace(fixed, is_varlen=True, have_topk_length=True, have_extra_topk_length=True, seed=3263),
+        dataclasses.replace(fixed, extra_fp8_kvcache_layout=quant.FP8KVCacheLayout.V41_FP8Sparse, seed=3264),
+    ]
 
 
 @dataclasses.dataclass
@@ -317,12 +353,15 @@ def test_flash_mla(p: TestParam) -> Result:
 
         splitkv_kernel_name = "flash_sparse_decode_fwd_kernel"
         combine_kernel_name = "flash_fwd_splitkv_mla_combine_kernel"
-        if p.fp8_kvcache_layout == quant.FP8KVCacheLayout.V41_FP8Sparse:
-            kernel_names = result.get_kernel_names()
-            if any("flash_sparse_decode_wg_kernel" in kernel for kernel in kernel_names):
-                splitkv_kernel_name = "flash_sparse_decode_wg_kernel"
-            if any("flash_fwd_mla_combine_kernel" in name for name in kernel_names):
-                combine_kernel_name = "flash_fwd_mla_combine_kernel"
+        # M890 routes packed V3.2 FP8 caches through the warpgroup kernel too.
+        kernel_names = result.get_kernel_names()
+        direct_kernel_name = "flash_sparse_decode_fwd_h8_fp8_fp4_direct_kernel"
+        if any(direct_kernel_name in kernel for kernel in kernel_names):
+            splitkv_kernel_name = direct_kernel_name
+        elif any("flash_sparse_decode_wg_kernel" in kernel for kernel in kernel_names):
+            splitkv_kernel_name = "flash_sparse_decode_wg_kernel"
+        if any("flash_fwd_mla_combine_kernel" in name for name in kernel_names):
+            combine_kernel_name = "flash_fwd_mla_combine_kernel"
 
         # Get individual kernel time usages
         kernel_time_usages_us: Dict[str, Optional[float]] = {}

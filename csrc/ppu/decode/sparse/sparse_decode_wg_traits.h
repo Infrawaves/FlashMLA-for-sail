@@ -47,6 +47,12 @@ using namespace cute;
 
 #if ACOMPUTE_VERSION >= 10500
 namespace cute {
+struct SparseTsmAddressUnit16 {
+    uint32_t base_units;
+    int leading_offset;
+    int stride_offset;
+};
+
 // Keep the SDK paired-cube descriptor, but calculate offsets in its native
 // 16-byte address units. All shared-memory bases are 16-byte aligned.
 template<class Element, int BlockH, bool Swap, bool Trans, int OddTile>
@@ -77,11 +83,16 @@ struct SparsePairedTsmUnit16 {
             if constexpr (Swap) sbo += (stg & 1u) ? -1 : 1;
             else lbo += (stg & 1u) ? -1 : 1;
         }
-        PPU0015_TSM_LD_SWZL_IMPL<Element, Trans, false>()(
-            reinterpret_cast<int*>(dst), static_cast<int>(units), lbo, sbo, 0);
+        copy_units(dst, {units, lbo, sbo});
 #else
         CUTE_RUNTIME_ASSERT("Paired TSM unit address requires PPU1.5");
 #endif
+    }
+
+    CUTE_HOST_DEVICE static void copy_units(void* dst, const SparseTsmAddressUnit16& address) {
+        PPU0015_TSM_LD_SWZL_IMPL<Element, Trans, false>{}(
+            reinterpret_cast<int*>(dst), static_cast<int>(address.base_units),
+            address.leading_offset, address.stride_offset, 0);
     }
 };
 
@@ -97,9 +108,17 @@ struct Copy_Traits<SparsePairedTsmUnit16<Element, BlockH, Swap, Trans, OddTile>>
     template<class TS, class LS, class TD, class LD>
     CUTE_HOST_DEVICE friend void copy_unpack(
         Copy_Traits const& traits, Tensor<TS, LS> const& src, Tensor<TD, LD>& dst) {
-        static_assert(is_mix_iterator<typename TS::iterator>::value);
-        traits.unpack(raw_pointer_cast(dst.data()), src.data().ptr_.get(),
-                      src.data().coord_, tuple_seq<decltype(src.data().coord_)>{});
+        if constexpr (is_mix_iterator<typename TS::iterator>::value) {
+            traits.unpack(raw_pointer_cast(dst.data()), src.data().ptr_.get(),
+                          src.data().coord_, tuple_seq<decltype(src.data().coord_)>{});
+        } else {
+            // A caller can reuse an address across a sequence of MMA fragments.
+            CUTE_STATIC_ASSERT_V(size(src) == _1{});
+            CUTE_STATIC_ASSERT_V(size(dst) == _8{});
+            auto words = recast<int>(dst);
+            SparsePairedTsmUnit16<Element, BlockH, Swap, Trans, OddTile>::copy_units(
+                raw_pointer_cast(words.data()), src(_0{}));
+        }
     }
 };
 } // namespace cute
@@ -121,6 +140,8 @@ struct Traits_v2 : public Traits<InputT_, !IsFP8_ && BlockM_ == 128 && (ACOMPUTE
 
     // Whether the KV cache stores FP8 (with dequant) or BF16 (direct read).
     static constexpr bool IsFP8 = IsFP8_;
+    // Independent cache codec flag: V3.2 still uses the BF16 paired operands.
+    static constexpr bool kV32FP8 = false;
     static constexpr bool kV41PairedPipeline = false;
     // Original metadata images process each parent's batch interval contiguously.
     static constexpr int kMetadataStripeFactor = 1;
@@ -359,6 +380,18 @@ struct Traits_v2 : public Traits<InputT_, !IsFP8_ && BlockM_ == 128 && (ACOMPUTE
     };
 };
 
+// Keep BF16 paired operands and PV4x2 while changing only the KV codec.
+struct V32OptimizedDecodeTraits : Traits_v2<cutlass::bfloat16_t, 576, false, 128> {
+    static constexpr bool kV32FP8 = true;
+    static constexpr int kBytesPerToken = 656;
+    static_assert(!IsFP8 && !kV41PairedPipeline && kHasExtraRopeTile &&
+                  kBlockN == 32 && kHeadDimV == 512 && kMetadataStripeFactor == 1);
+    // The host pass uses SDK 10000; only the M890 device image is launched.
+#if ACOMPUTE_VERSION >= 10500
+    static_assert(CvtGemmSwzlLd && kUsePv4x2);
+#endif
+};
+
 // Two private CTAs process alternate batch atoms of one unchanged metadata row.
 // Precision, layouts, K ranges and split-output slots are inherited from T.
 template<typename T>
@@ -380,6 +413,7 @@ struct Hs64BaseTraits {
     static constexpr int kArch = Arch;
     using InputT = cutlass::bfloat16_t;
     using ElementAccum = float;
+    using index_t = Flash_fwd_params::index_t;
 
     static constexpr int kBlockN = Config::BLOCK_SIZE_N;
     static constexpr int kHeadDimV = Config::HEAD_DIM_V;
@@ -450,6 +484,7 @@ struct Hs64Traits : public Hs64BaseTraits<Arch> {
 
     using Base = Hs64BaseTraits<Arch>;
     using InputT = typename Base::InputT;
+    using kv_offset_t = std::conditional_t<IsV41FP8, uint32_t, typename Base::index_t>;
 
     // Unchecked prefetch is reserved for the host-selected full-tile path.
     static constexpr bool kGuardIndices = GuardIndices;
@@ -458,6 +493,8 @@ struct Hs64Traits : public Hs64BaseTraits<Arch> {
     static constexpr bool kMultiPrefillHeadTiles = false;
     static constexpr bool kParkQ5Fragment = false;
     static constexpr bool kV41FP8 = IsV41FP8;
+    static constexpr bool kV40FP8 = false;
+    static constexpr bool kQuantizedCache = IsV41FP8;
     static constexpr bool kExtraFP4 = IsExtraFP4;
 
     static constexpr int kHeadDim = HeadDimK;
@@ -718,6 +755,13 @@ struct Hs64Traits : public Hs64BaseTraits<Arch> {
     };
 };
 
+struct Hs64V40Traits : Hs64Traits<512, true, 89, true, false> {
+    static constexpr bool kV41FP8 = false;
+    static constexpr bool kV40FP8 = true;
+    static constexpr bool kQuantizedCache = true;
+    static constexpr int kBytesPerToken = 576;
+};
+
 // Each CTA owns one M64 head tile, without split-KV. Query grouping is
 // selected by the launcher only when enough independent CTAs remain.
 template<int HeadDimK, int Arch = 89, bool GroupQueries = true,
@@ -945,6 +989,10 @@ struct SparseDecodeV41BaseTraits : Traits_v2<cutlass::bfloat16_t, 512, true> {
 struct SparseDecodeV41Traits : SparseDecodeV41BaseTraits {
     // Select the V4.1 paired pipeline without enabling the legacy QK/PV variants.
     static constexpr bool kV41PairedPipeline = true;
+    static constexpr bool kFusedNativeDecode = false;
+    static __forceinline__ __device__ float score_scale(float scale, int) {
+        return scale;
+    }
     static constexpr int kAtomLayoutM = 8;
     static constexpr int kMmaThreads = 256;
     static constexpr bool kIsCrossCut = false;

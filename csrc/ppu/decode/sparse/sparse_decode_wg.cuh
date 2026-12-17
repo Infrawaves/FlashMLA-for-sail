@@ -17,6 +17,7 @@
 #pragma once
 
 #include "kerutils/host/host.h"
+#include "kerutils/common/api_compat.h"
 
 #include <cute/tensor.hpp>
 #include <climits>
@@ -62,6 +63,26 @@ __forceinline__ __device__ uint4 fp8_words_to_scaled_bf16x8_bits(
     auto dst = make_tensor(make_rmem_ptr(out_bits), Layout<Shape<_4>>{});
     flash::fp8_to_bf16(src, dst, scale);
     return uint4{out_bits[0], out_bits[1], out_bits[2], out_bits[3]};
+}
+
+template<typename T>
+__forceinline__ __device__ uint4 fp8_words_to_scaled_bf16x8_bits(
+        uint32_t first_word, uint32_t second_word, __nv_bfloat162 scale2) {
+    if constexpr(T::kFusedNativeDecode) {
+        return T::fp8_words_to_scaled_bf16x8_bits(first_word, second_word, scale2);
+    } else {
+        return fp8_words_to_scaled_bf16x8_bits(
+            first_word, second_word, FLASH_MLA_BF162FLOAT(FLASH_MLA_LOW2BF16(scale2)));
+    }
+}
+
+template<typename T>
+__forceinline__ __device__ uint4 quant_cache_fp4_word_to_bf16x2_bits(uint32_t word) {
+    if constexpr(T::kFusedNativeDecode) {
+        return T::fp4_word_to_bf16x2_bits(word);
+    } else {
+        return flash::fp4_word_to_bf16x2_bits(word);
+    }
 }
 
 struct V41RowAddress32 {
@@ -143,7 +164,7 @@ __forceinline__ __device__ void quant_cache_fp4_async_issue(
         __ppu_pipeline_memcpy_async_zfill(slot+16+group*4,
             scales+(scale_idx&~3),4,valid?0:4,1);
     }
-    __pipeline_commit();
+    FLASH_MLA_PIPE_COMMIT();
 }
 template<int S,int E,typename T,bool FRONT_DRAIN,typename RawK>
 __forceinline__ __device__ void quant_cache_fp4_async_finish(RawK &raw_sK,int tidx) {
@@ -158,7 +179,7 @@ __forceinline__ __device__ void quant_cache_fp4_async_finish(RawK &raw_sK,int ti
         cutlass::arch::NamedBarrier::sync(256,
             static_cast<cutlass::arch::ReservedNamedBarriers>(1+(threadIdx.x>>8)));
     }
-    __pipeline_wait_prior(0);
+    FLASH_MLA_PIPE_WAIT_PRIOR(0);
     const auto *slot=quant_cache_fp4_async_slot<T>();
     #pragma unroll
     for(int group=0;group<2;++group) {
@@ -168,11 +189,11 @@ __forceinline__ __device__ void quant_cache_fp4_async_finish(RawK &raw_sK,int ti
             const int scale_idx=(S+2*group)*4+old_lane;
             const uint8_t raw=uint8_t(scale_word>>((scale_idx&3)*8));
             const float scale=float(*reinterpret_cast<const __nv_fp8_e4m3*>(&raw));
-            const __nv_bfloat162 scale2=__float2bfloat162_rn(scale);
+            const __nv_bfloat162 scale2=FLASH_MLA_FLOAT2BF162_RN(scale);
             const uint32_t words[2]={packed.x,packed.y};
             #pragma unroll
             for(int half=0;half<2;++half) {
-                const uint4 word_bits=flash::fp4_word_to_bf16x2_bits(words[half]);
+                const uint4 word_bits=quant_cache_fp4_word_to_bf16x2_bits<T>(words[half]);
                 const uint32_t decoded[4]={word_bits.x,word_bits.y,word_bits.z,word_bits.w};
                 uint32_t out_bits[4]{};
                 #pragma unroll
@@ -245,9 +266,8 @@ __forceinline__ __device__ void quant_cache_load_fp8(
                 const uint32_t words[4]={packed.x,packed.y,packed.z,packed.w};
                 #pragma unroll
                 for(int half=0;half<2;++half) {
-                    const uint4 out_bits = fp8_words_to_scaled_bf16x8_bits(
-                        words[half * 2], words[half * 2 + 1],
-                        __bfloat162float(__low2bfloat16(scale2)));
+                    const uint4 out_bits = fp8_words_to_scaled_bf16x8_bits<T>(
+                        words[half * 2], words[half * 2 + 1], scale2);
                     const int pos=(half==0?first_chunk:second_chunk)+group*4096;
                     *reinterpret_cast<uint4*>(dst+pos)=out_bits;
                 }
@@ -293,9 +313,8 @@ __forceinline__ __device__ void quant_cache_load_fp8(
                 const uint32_t words[4]={packed.x,packed.y,packed.z,packed.w};
                 #pragma unroll
                 for(int half=0;half<2;++half) {
-                    const uint4 out_bits = fp8_words_to_scaled_bf16x8_bits(
-                        words[half * 2], words[half * 2 + 1],
-                        __bfloat162float(__low2bfloat16(scale2)));
+                    const uint4 out_bits = fp8_words_to_scaled_bf16x8_bits<T>(
+                        words[half * 2], words[half * 2 + 1], scale2);
                     const int pos=(half==0?first_chunk:second_chunk)+group*4096;
                     *reinterpret_cast<uint4*>(dst+pos)=out_bits;
                 }
@@ -440,11 +459,11 @@ __forceinline__ __device__ void quant_cache_fp4_register_finish(RawK &raw_sK,int
             const int scale_idx=(S+2*group)*4+old_lane;
             const uint8_t raw=uint8_t(scale_word>>((scale_idx&3)*8));
             const float scale=float(*reinterpret_cast<const __nv_fp8_e4m3*>(&raw));
-            const __nv_bfloat162 scale2=__float2bfloat162_rn(scale);
+            const __nv_bfloat162 scale2=FLASH_MLA_FLOAT2BF162_RN(scale);
             const uint32_t words[2]={packed.x,packed.y};
             #pragma unroll
             for(int half=0;half<2;++half) {
-                const uint4 word_bits=flash::fp4_word_to_bf16x2_bits(words[half]);
+                const uint4 word_bits=quant_cache_fp4_word_to_bf16x2_bits<T>(words[half]);
                 const uint32_t decoded[4]={word_bits.x,word_bits.y,word_bits.z,word_bits.w};
                 uint32_t out_bits[4]{};
                 #pragma unroll
@@ -493,9 +512,8 @@ __forceinline__ __device__ void quant_cache_fp8_register_finish(
                 const uint32_t words[4]={packed.x,packed.y,packed.z,packed.w};
                 #pragma unroll
                 for(int half=0;half<2;++half) {
-                    const uint4 out_bits = fp8_words_to_scaled_bf16x8_bits(
-                        words[half * 2], words[half * 2 + 1],
-                        __bfloat162float(__low2bfloat16(scale2)));
+                    const uint4 out_bits = fp8_words_to_scaled_bf16x8_bits<T>(
+                        words[half * 2], words[half * 2 + 1], scale2);
                     const int pos=(half==0?first_chunk:second_chunk)+group*4096;
                     *reinterpret_cast<uint4*>(dst+pos)=out_bits;
                 }
@@ -1512,6 +1530,11 @@ __forceinline__ __device__ void wg0_bunch_0(
     CUTLASS_PRAGMA_UNROLL
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
         int row_idx = get_AorC_row_idx<T::kAtomLayoutM>(local_row_idx, idx_in_warpgroup);
+        const float row_scale = [&]() {
+            if constexpr(T::kV41PairedPipeline) return T::score_scale(scale_softmax_log2, row_idx);
+            else return scale_softmax_log2;
+        }();
+        const float scale_softmax_log2 = row_scale;
 
         // Mask, and get row-wise max
         float cur_max = MAX_INIT_VAL;
@@ -1581,6 +1604,11 @@ __forceinline__ __device__ auto wg1_bunch_0(
     CUTLASS_PRAGMA_UNROLL
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
         int row_idx = get_AorC_row_idx<T::kAtomLayoutM>(local_row_idx, idx_in_warpgroup);
+        const float row_scale = [&]() {
+            if constexpr(T::kV41PairedPipeline) return T::score_scale(scale_softmax_log2, row_idx);
+            else return scale_softmax_log2;
+        }();
+        const float scale_softmax_log2 = row_scale;
 
         float cur_max;
         if (r_cur_max_in) {
@@ -1721,6 +1749,13 @@ __forceinline__ __device__ void wg1_bunch_0_pre(
         }
         cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 1));
         cur_max = max(cur_max, __shfl_xor_sync(0xffffffff, cur_max, 2));
+        const float row_scale = [&]() {
+            if constexpr(T::kV41PairedPipeline) {
+                const int row_idx = get_AorC_row_idx<T::kAtomLayoutM>(local_row_idx, idx_in_warpgroup);
+                return T::score_scale(scale_softmax_log2, row_idx);
+            } else return scale_softmax_log2;
+        }();
+        const float scale_softmax_log2 = row_scale;
         r_cur_max[local_row_idx] = cur_max * scale_softmax_log2;
     }
     }
@@ -2157,9 +2192,33 @@ __forceinline__ __device__ void store_o(
     }
 }
 
+struct V32SingleTaskDecodeTraits : V32OptimizedDecodeTraits {};
+
+__forceinline__ __device__ bool resolve_v32_single_task(
+        const Flash_fwd_params &p, int ordinal, int &partition, int &batch) {
+    int64_t prefix = 0;
+    for (int candidate = 0; candidate < p.num_sm_parts; ++candidate) {
+        const int *metadata = p.tile_scheduler_metadata_ptr +
+            int64_t(candidate) * TileSchedulerMetaDataSize;
+        const int4 schedule = *reinterpret_cast<const int4*>(metadata);
+        if (schedule.x >= p.b) continue;
+        const int64_t count = int64_t(schedule.z) - schedule.x + 1;
+        if (ordinal >= prefix && int64_t(ordinal) - prefix < count) {
+            partition = candidate;
+            batch = schedule.x + int(int64_t(ordinal) - prefix);
+            return true;
+        }
+        prefix += count;
+    }
+    return false;
+}
+
 // Internal address representation for aligned, main-only cache spans below 64GiB.
 template<typename T>
-struct CompactKAddrTraits : T { using Bf16KAddr = uint32_t; };
+struct CompactKAddrTraits : T {
+    static_assert(!T::kV32FP8, "Packed V3.2 uses full 64-bit byte addresses");
+    using Bf16KAddr = uint32_t;
+};
 template<typename T, typename = void>
 struct WgKAddrType { using type = typename T::InputT*; };
 template<typename T>
@@ -2191,6 +2250,31 @@ __forceinline__ __device__ WgKAddr<T> compute_K_addr_bf16(
     using InputT = typename T::InputT;
     constexpr int kBlockN        = Base::kBlockN;
     constexpr int kBytesPerToken = T::kBytesPerToken;
+
+    if constexpr (T::kV32FP8) {
+        static_assert(!T::IsFP8 && T::kHeadDim == 576 && T::kBlockM == 128 &&
+                      std::is_same_v<WgKAddr<T>, InputT*>);
+        const int effective_block = USE_EXTRA ? block_idx_kv - ori_block_max : block_idx_kv;
+        const int page_size = USE_EXTRA ? params.extra_page_block_size : params.page_block_size;
+        const int length = USE_EXTRA ? extra_seqlen_k : seqlen_k;
+        const int storage = USE_EXTRA ? params.extra_topk : params.topk;
+        const int blocks = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
+        const int token = tidx / 8;
+        const int64_t position = int64_t(effective_block) * kBlockN + token;
+        const int index = position >= 0 && position < length && position < storage
+            ? *pre_token_idx : -1;
+        is_valid = index >= 0 && int64_t(index) < int64_t(blocks) * page_size;
+        if constexpr (S == 0) {
+            if (tidx % 8 == 0) smem_valid_indices(vi_buf, token) = is_valid;
+        }
+        auto *base = reinterpret_cast<uint8_t*>(USE_EXTRA ? params.extra_k_ptr : params.k_ptr);
+        const int64_t stride = USE_EXTRA ? params.extra_k_batch_stride : params.k_batch_stride;
+        const int page = is_valid ? index >> __builtin_ctz(page_size) : 0;
+        const int off = is_valid ? index & (page_size - 1) : 0;
+        // Packed cache offsets are byte strides, not BF16 element strides.
+        return reinterpret_cast<InputT*>(base + int64_t(page) * stride +
+            int64_t(off) * kBytesPerToken + (tidx & 7) * 8);
+    }
 
     // Use if constexpr to force compile-time branch elimination (PPU compiler doesn't optimize ternary with template params)
     int effective_block, page_block_size, valid_len;
@@ -2298,10 +2382,179 @@ __forceinline__ __device__ const int* wg_query_indices(
     return indices + static_cast<int64_t>(query_idx) * row_stride;
 }
 
+template<int Tile, typename T, bool Pair = false, typename TensorSK>
+__forceinline__ __device__ void finish_v32_optimized_k_tile(
+    TensorSK &sK, const uint4 &packed, float scale, bool valid, int tidx) {
+    static_assert(T::kV32FP8 && Tile >= 0 && Tile < 9 && T::kBlockN == 32);
+    static_assert(!Pair || (Tile < 8 && Tile % 2 == 0));
+    const int row = tidx / 8, lane = tidx & 7;
+    const __nv_bfloat162 scale_pair = FLASH_MLA_FLOAT2BF162_RN(scale);
+    #pragma unroll
+    for (int half = 0; half < (Pair ? 2 : 1); ++half) {
+        uint4 output{};
+        if constexpr (Tile == 8) {
+            output = packed; // Raw BF16 RoPE, never scaled or converted.
+        } else if (valid) {
+            const uint32_t words[2] = {half == 0 ? packed.x : packed.z,
+                                       half == 0 ? packed.y : packed.w};
+            uint32_t bits[4];
+            #pragma unroll
+            for (int word = 0; word < 2; ++word) {
+                const __nv_fp8x4_e4m3 fp8 = *reinterpret_cast<const __nv_fp8x4_e4m3*>(&words[word]);
+                const float4 values = (float4)fp8;
+                const __nv_bfloat162 lo = __hmul2(
+                    FLASH_MLA_FLOAT22BF162_RN({values.x, values.y}), scale_pair);
+                const __nv_bfloat162 hi = __hmul2(
+                    FLASH_MLA_FLOAT22BF162_RN({values.z, values.w}), scale_pair);
+                bits[word * 2] = *reinterpret_cast<const uint32_t*>(&lo);
+                bits[word * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
+            }
+            output = uint4{bits[0], bits[1], bits[2], bits[3]};
+        }
+        const int dst_lane = Pair ? (lane & 3) * 2 + half : lane;
+        const int col = (dst_lane ^ (row % 8)) * 8;
+        const int parity = Pair ? lane / 4 : Tile % 2;
+        const int offset = Tile == 8
+            ? Tile * T::kBlockN * 64 + row * 64 + col
+            : (Tile & ~1) * T::kBlockN * 64 + (row / 16) * 2048
+                + parity * 1024 + (row % 16) * 64 + col;
+        *reinterpret_cast<uint4*>(sK.data().get() + offset) = output;
+    }
+}
+
+struct V32DecodedPair { uint4 halves[2]; };
+
+__forceinline__ __device__ V32DecodedPair decode_v32_preloaded_pair(
+    const uint4 &packed, float scale, bool valid) {
+    V32DecodedPair decoded{};
+    const __nv_bfloat162 scale_pair = FLASH_MLA_FLOAT2BF162_RN(scale);
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        if (valid) {
+            const uint32_t words[2] = {half == 0 ? packed.x : packed.z,
+                                       half == 0 ? packed.y : packed.w};
+            uint32_t bits[4];
+            #pragma unroll
+            for (int word = 0; word < 2; ++word) {
+                const __nv_fp8x4_e4m3 fp8 = *reinterpret_cast<const __nv_fp8x4_e4m3*>(&words[word]);
+                const float4 values = (float4)fp8;
+                const __nv_bfloat162 lo = __hmul2(
+                    FLASH_MLA_FLOAT22BF162_RN({values.x, values.y}), scale_pair);
+                const __nv_bfloat162 hi = __hmul2(
+                    FLASH_MLA_FLOAT22BF162_RN({values.z, values.w}), scale_pair);
+                bits[word * 2] = *reinterpret_cast<const uint32_t*>(&lo);
+                bits[word * 2 + 1] = *reinterpret_cast<const uint32_t*>(&hi);
+            }
+            decoded.halves[half] = uint4{bits[0], bits[1], bits[2], bits[3]};
+        }
+    }
+    return decoded;
+}
+
+template<typename T, typename TensorSK>
+__forceinline__ __device__ void store_v32_predecoded_tiles45(
+    TensorSK &sK, const V32DecodedPair &decoded, int tidx) {
+    static_assert(std::is_same_v<T, V32SingleTaskDecodeTraits> && T::kBlockN == 32);
+    const int row = tidx / 8, lane = tidx & 7;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int dst_lane = (lane & 3) * 2 + half;
+        const int col = (dst_lane ^ (row % 8)) * 8;
+        const int offset = 4 * T::kBlockN * 64 + (row / 16) * 2048
+            + (lane / 4) * 1024 + (row % 16) * 64 + col;
+        *reinterpret_cast<uint4*>(sK.data().get() + offset) = decoded.halves[half];
+    }
+}
+
+template<int Tile, typename T, bool Pair = false, typename TensorSK>
+__forceinline__ __device__ void store_v32_optimized_k_tile(
+    TensorSK &sK, const uint8_t *row_ptr, bool valid, int tidx) {
+    const int lane = tidx & 7;
+    uint4 packed{};
+    float scale = 0.0f;
+    if (valid) {
+        if constexpr (Tile == 8) {
+            packed = __ldg(reinterpret_cast<const uint4*>(row_ptr + 528 + lane * 16));
+        } else {
+            if constexpr (Pair) {
+                packed = __ldg(reinterpret_cast<const uint4*>(row_ptr + Tile * 64 + lane * 16));
+            } else {
+                const uint2 part = __ldg(reinterpret_cast<const uint2*>(row_ptr + Tile * 64 + lane * 8));
+                packed.x = part.x;
+                packed.y = part.y;
+            }
+            scale = __ldg(reinterpret_cast<const float*>(row_ptr + 512) + Tile / 2);
+        }
+    }
+    finish_v32_optimized_k_tile<Tile, T, Pair>(sK, packed, scale, valid, tidx);
+}
+
+template<int S, int E, typename T, typename TensorSK>
+__forceinline__ __device__ void store_v32_optimized_k_tiles(
+    TensorSK &sK, const uint8_t *row_ptr, bool valid, int tidx) {
+    if constexpr (S < E) {
+        constexpr bool pair = S < 8 && S % 2 == 0 && S + 1 < E;
+        store_v32_optimized_k_tile<S, T, pair>(sK, row_ptr, valid, tidx);
+        store_v32_optimized_k_tiles<S + (pair ? 2 : 1), E, T>(sK, row_ptr, valid, tidx);
+    }
+}
+
+struct V32LowRegisterPacket {
+    uint4 tiles01, tiles23; // 16 FP8 values per lane per 128-dim scale group.
+    float scale01, scale23;
+};
+struct V32HighRegisterPacket {
+    uint4 tiles45, tiles67, tile8;
+    float scale45, scale67;
+};
+struct EmptyV32RegisterPacket {};
+template<typename T>
+using WgV32LowPacket = std::conditional_t<T::kV32FP8, V32LowRegisterPacket, EmptyV32RegisterPacket>;
+template<typename T>
+using WgV32HighPacket = std::conditional_t<T::kV32FP8, V32HighRegisterPacket, EmptyV32RegisterPacket>;
+template<int S, int E, typename T>
+using WgV32RegisterPacket = std::conditional_t<S == 4 && E == 9, WgV32HighPacket<T>, WgV32LowPacket<T>>;
+
+template<typename T>
+__forceinline__ __device__ V32LowRegisterPacket load_v32_low_register_packet(
+    WgKAddr<T> token_addr, bool valid, int tidx) {
+    static_assert(T::kV32FP8 && std::is_same_v<WgKAddr<T>, typename T::InputT*>);
+    V32LowRegisterPacket packet{};
+    if (valid) {
+        const auto *row = reinterpret_cast<const uint8_t*>(token_addr) - (tidx & 7) * 8;
+        const int lane = tidx & 7;
+        packet.tiles01 = __ldg(reinterpret_cast<const uint4*>(row + lane * 16));
+        packet.tiles23 = __ldg(reinterpret_cast<const uint4*>(row + 128 + lane * 16));
+        const float2 scales = __ldg(reinterpret_cast<const float2*>(row + 512));
+        packet.scale01 = scales.x;
+        packet.scale23 = scales.y;
+    }
+    return packet; // No shared writes, barrier operations, or forced load wait.
+}
+
+template<typename T>
+__forceinline__ __device__ V32HighRegisterPacket load_v32_high_register_packet(
+    WgKAddr<T> token_addr, bool valid, int tidx) {
+    static_assert(T::kV32FP8 && std::is_same_v<WgKAddr<T>, typename T::InputT*>);
+    V32HighRegisterPacket packet{};
+    if (valid) {
+        const auto *row = reinterpret_cast<const uint8_t*>(token_addr) - (tidx & 7) * 8;
+        const int lane = tidx & 7;
+        packet.tiles45 = __ldg(reinterpret_cast<const uint4*>(row + 256 + lane * 16));
+        packet.tiles67 = __ldg(reinterpret_cast<const uint4*>(row + 384 + lane * 16));
+        const float2 scales = __ldg(reinterpret_cast<const float2*>(row + 520));
+        packet.scale45 = scales.x;
+        packet.scale67 = scales.y;
+        packet.tile8 = __ldg(reinterpret_cast<const uint4*>(row + 528 + lane * 16));
+    }
+    return packet;
+}
+
 // Phase 2: Issue cp.async using precomputed token_ptr + prefetch next token index.
 // LOAD_USE_EXTRA removed: k_base_ptr is dummy (overwritten by token_ptr), only PREFETCH_USE_EXTRA matters
 template<int S, int E, bool PREFETCH_USE_EXTRA, typename T, bool DO_PREFETCH = true,
-         bool DO_COPY = true, bool DO_COMMIT = true, typename TensorSK>
+         bool DO_COPY = true, bool DO_COMMIT = true, bool USE_REGISTER_PACKET = false,
+         typename TensorSK>
 __forceinline__ __device__ void issue_K_load_bf16(
     const Flash_fwd_mla_params &params,
     TensorSK &sK_buf,
@@ -2316,14 +2569,49 @@ __forceinline__ __device__ void issue_K_load_bf16(
     int *pre_token_idx,
     int next_block_idx,
     int end_block_idx,
-    int extra_seqlen_k
+    int extra_seqlen_k,
+    const WgV32RegisterPacket<S, E, T> *packet = nullptr,
+    const V32DecodedPair *decoded45 = nullptr
 ) {
     using Base   = typename T::Base;
     using InputT = typename T::InputT;
     constexpr int kBlockN          = Base::kBlockN;
     constexpr int kThreadsPerWg    = Base::NUM_THREADS / 2;
+    static_assert(!USE_REGISTER_PACKET || (T::kV32FP8 && DO_COPY &&
+        ((S == 0 && E == 4) || (S == 4 && E == 9))));
 
-    if constexpr (DO_COPY) {
+    if constexpr (T::kV32FP8) {
+#if ACOMPUTE_VERSION >= 10500
+        static_assert(!T::IsFP8 && T::CvtGemmSwzlLd && T::kUsePv4x2);
+#endif
+        if constexpr (DO_COPY) {
+            if constexpr (USE_REGISTER_PACKET) {
+                if constexpr (S == 0 && E == 4) {
+                    finish_v32_optimized_k_tile<0, T, true>(sK_buf, packet->tiles01, packet->scale01, is_valid, tidx);
+                    finish_v32_optimized_k_tile<2, T, true>(sK_buf, packet->tiles23, packet->scale23, is_valid, tidx);
+                } else {
+                    if constexpr (std::is_same_v<T, V32SingleTaskDecodeTraits>) {
+                        if (decoded45) store_v32_predecoded_tiles45<T>(sK_buf, *decoded45, tidx);
+                        else finish_v32_optimized_k_tile<4, T, true>(sK_buf, packet->tiles45, packet->scale45, is_valid, tidx);
+                    } else {
+                        finish_v32_optimized_k_tile<4, T, true>(sK_buf, packet->tiles45, packet->scale45, is_valid, tidx);
+                    }
+                    finish_v32_optimized_k_tile<6, T, true>(sK_buf, packet->tiles67, packet->scale67, is_valid, tidx);
+                    finish_v32_optimized_k_tile<8, T, false>(sK_buf, packet->tile8, 0.0f, is_valid, tidx);
+                }
+            } else {
+                const auto *row = reinterpret_cast<const uint8_t*>(token_addr) - (tidx & 7) * 8;
+                store_v32_optimized_k_tiles<S, E, T>(sK_buf, row, is_valid, tidx);
+            }
+        }
+        if constexpr (DO_COMMIT) {
+            // Early high-bank copies must not publish before this commit.
+            __threadfence_block();
+            NamedBarrier::sync(256,
+                static_cast<cutlass::arch::ReservedNamedBarriers>(6 + (threadIdx.x >> 8)));
+            cutlass::arch::cpasync_barrier_arrive_noinc(barriers_K);
+        }
+    } else if constexpr (DO_COPY) {
         using KVCacheGmem = flash::KVCacheGmemBf16<InputT, kBlockN, kThreadsPerWg, T::kHeadDim>;
         using GmemTiledCopyKNoAiu = typename KVCacheGmem::GmemTiledCopy;
         GmemTiledCopyKNoAiu gmem_tiled_copy_K;
@@ -2591,8 +2879,8 @@ __forceinline__ __device__ void load_and_dequant_sparse_K_staged(
                     packed4 = __ldg(reinterpret_cast<const uint4*>(data));
                 }
                 const __nv_bfloat162 scales_bf16x2[2] = {
-                    __float2bfloat162_rn(scales_fp4[0]),
-                    __float2bfloat162_rn(scales_fp4[1])
+                    FLASH_MLA_FLOAT2BF162_RN(scales_fp4[0]),
+                    FLASH_MLA_FLOAT2BF162_RN(scales_fp4[1])
                 };
                 const uint32_t words[4] = {packed4.x, packed4.y, packed4.z, packed4.w};
                 #pragma unroll
@@ -2929,7 +3217,8 @@ __forceinline__ __device__ void wg0_subroutine(
     WgKAddr<T> &precomp_ptr0,
     WgKAddr<T> &precomp_ptr1,
     bool &precomp_valid0,
-    bool &precomp_valid1
+    bool &precomp_valid1,
+    WgV32LowPacket<T> &first_register_packet
 ) {
     int start_token_idx = block_idx * T::kBlockN;
     int nxt_block0 = block_idx+2;
@@ -2983,9 +3272,10 @@ __forceinline__ __device__ void wg0_subroutine(
     // Cross-WG: wg0 loads tiles 0-3 for nxt_block0 (async cp.async, doesn't block)
     if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
         if constexpr (!T::IsFP8) {
-            issue_K_load_bf16<0, 4, NEXT_EXTRA, T>(params, nxt_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[0],
+            // Preloaded bytes may be written only after this bank's readers retire.
+            issue_K_load_bf16<0, 4, NEXT_EXTRA, T, true, true, true, T::kV32FP8>(params, nxt_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[0],
                 idx_in_warpgroup, ori_block_max, precomp_ptr0, precomp_valid0,
-                pre_token_idx, nxt_block0 + 2, end_block_idx, extra_seqlen_k);
+                pre_token_idx, nxt_block0 + 2, end_block_idx, extra_seqlen_k, &first_register_packet);
         } else {
             int vi_preload_wg0 = 1 - vi_softmax_wg0;         // 1 or 0
             load_and_dequant_sparse_K_staged<0, 4, T, T::kV41FP8>(
@@ -2993,6 +3283,14 @@ __forceinline__ __device__ void wg0_subroutine(
                 /*buf_idx=*/(kv_idx + 2) % 3, &barriers_K0[0],
                 idx_in_warpgroup, ori_block_max, smem_valid_indices, vi_preload_wg0,
                 prefetched_idx0);
+        }
+    }
+
+    WgV32LowPacket<T> second_register_packet{};
+    if constexpr (T::kV32FP8 && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+        if (nxt_block1 < end_block_idx) {
+            second_register_packet = load_v32_low_register_packet<T>(
+                precomp_ptr1, precomp_valid1, idx_in_warpgroup);
         }
     }
 
@@ -3027,11 +3325,11 @@ __forceinline__ __device__ void wg0_subroutine(
     }
 
     // Cross-WG: wg0 loads tiles 0-3 for nxt_block1
-    if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
+    if constexpr (!T::kV32FP8 && !IS_BLK0_LAST && !IS_BLK1_LAST) {
         if constexpr (!T::IsFP8) {
-            issue_K_load_bf16<0, 4, NEXT_EXTRA, T>(params, nxt_sK1, batch_idx, nxt_block1, seqlen_k, &barriers_K1[0],
+            issue_K_load_bf16<0, 4, NEXT_EXTRA, T, true, true, true, T::kV32FP8>(params, nxt_sK1, batch_idx, nxt_block1, seqlen_k, &barriers_K1[0],
                 idx_in_warpgroup, ori_block_max, precomp_ptr1, precomp_valid1,
-                pre_token_idx_b, nxt_block1 + 2, end_block_idx, extra_seqlen_k);
+                pre_token_idx_b, nxt_block1 + 2, end_block_idx, extra_seqlen_k, &second_register_packet);
         } else {
             int vi_preload_wg1 = 3 - vi_softmax_wg0;    // 3 or 2 (BF16 nxt_block1 preload; FP8 skips nxt_block1)
             load_and_dequant_sparse_K_staged<0, 4, T, T::kV41FP8>(
@@ -3056,6 +3354,13 @@ __forceinline__ __device__ void wg0_subroutine(
     // __syncthreads after its arrive_and_wait(sP0Ready).
     if constexpr (T::kBlockM == 64) {
         __syncthreads();
+    }
+
+    // P0 publication does not depend on the next low K bank.
+    if constexpr (T::kV32FP8 && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+        issue_K_load_bf16<0, 4, NEXT_EXTRA, T, true, true, true, true>(params, nxt_sK1, batch_idx, nxt_block1, seqlen_k, &barriers_K1[0],
+            idx_in_warpgroup, ori_block_max, precomp_ptr1, precomp_valid1,
+            pre_token_idx_b, nxt_block1 + 2, end_block_idx, extra_seqlen_k, &second_register_packet);
     }
 
     // sP1 ready via sScale1Ready. remote PV can proceed after sP0Ready sync.
@@ -3085,6 +3390,14 @@ __forceinline__ __device__ void wg0_subroutine(
                 params, batch_idx, next_nxt_block1, seqlen_k,
                 idx_in_warpgroup, ori_block_max, smem_valid_indices, next_vi_preload_wg1,
                 pre_token_idx_b, extra_seqlen_k, precomp_valid1);
+        }
+    }
+
+    if constexpr (T::kV32FP8 && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+        // The final iteration leaves the next index cache stale.
+        if (block_idx + 4 < end_block_idx) {
+            first_register_packet = load_v32_low_register_packet<T>(
+                precomp_ptr0, precomp_valid0, idx_in_warpgroup);
         }
     }
 
@@ -3276,49 +3589,70 @@ __forceinline__ __device__ void wg1_subroutine(
         __syncthreads();
     }
 
-    // Issue rO1 += rP1b @ sV1R
-    if constexpr (T::kUsePv4x2) {
-        __ppu_barrier_sync(7, 256, 15u);
-    }
-    wg1_scale0_rO1<T>(rO1, sScale0, sScale1, idx_in_warpgroup);
-    if constexpr (!IS_BLK0_LAST) {
-        if constexpr (T::kUsePv4x2) {
-            warpgroup_cooperative_pv_gemm_remoteP<T>(sP1, sV1R, rO1, idx_in_warpgroup, wg_idx);
-        } else if constexpr (T::kIsCrossCut) {
-            // (4,2) layout: each N-warp only has 16/32 P columns, localP broken.
-            // sP1 already saved above, use per-WG barrier then remoteP from SMEM.
-            const int barrier_id = 6 + static_cast<int>(threadIdx.x >> 8);
-            NamedBarrier::sync(
-                256, static_cast<cutlass::arch::ReservedNamedBarriers>(barrier_id));
-            warpgroup_cooperative_pv_gemm_remoteP<T>(sP1, sV1R, rO1, idx_in_warpgroup, wg_idx);
-        } else {
-            warpgroup_cooperative_pv_gemm_localP<T>(rP1b, sV1R, rO1, idx_in_warpgroup, wg_idx);
+    {
+        WgV32HighPacket<T> even_register_packet{};
+        if constexpr (T::kV32FP8 && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+            even_register_packet = load_v32_high_register_packet<T>(
+                precomp_ptr1, precomp_valid1, idx_in_warpgroup);
         }
-    }
 
-    // Sync with WG0: ensures WG0 doesn't overwrite sP0 before we read it.
-    NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sP0Ready);
+        // Issue rO1 += rP1b @ sV1R
+        if constexpr (T::kUsePv4x2) {
+            __ppu_barrier_sync(7, 256, 15u);
+        }
+        wg1_scale0_rO1<T>(rO1, sScale0, sScale1, idx_in_warpgroup);
+        if constexpr (!IS_BLK0_LAST) {
+            if constexpr (T::kUsePv4x2) {
+                warpgroup_cooperative_pv_gemm_remoteP<T>(sP1, sV1R, rO1, idx_in_warpgroup, wg_idx);
+            } else if constexpr (T::kIsCrossCut) {
+                // (4,2) layout: each N-warp only has 16/32 P columns, localP broken.
+                // sP1 already saved above, use per-WG barrier then remoteP from SMEM.
+                const int barrier_id = 6 + static_cast<int>(threadIdx.x >> 8);
+                NamedBarrier::sync(
+                    256, static_cast<cutlass::arch::ReservedNamedBarriers>(barrier_id));
+                warpgroup_cooperative_pv_gemm_remoteP<T>(sP1, sV1R, rO1, idx_in_warpgroup, wg_idx);
+            } else {
+                warpgroup_cooperative_pv_gemm_localP<T>(rP1b, sV1R, rO1, idx_in_warpgroup, wg_idx);
+            }
+        }
 
-    // [BlockM=64 only] CTA-wide barrier for cross-wg SMEM visibility.
-    // Matches the __syncthreads() in wg0_subroutine after its arrive(sP0Ready).
-    // Also implicitly publishes wg1's sP1 store to wg0 for remote PV GEMM.
-    if constexpr (T::kBlockM == 64) {
-        __syncthreads();
-    }
+        std::conditional_t<std::is_same_v<T, V32SingleTaskDecodeTraits>,
+            V32DecodedPair, EmptyV32RegisterPacket> decoded45{};
+        if constexpr (std::is_same_v<T, V32SingleTaskDecodeTraits> && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+            decoded45 = decode_v32_preloaded_pair(
+                even_register_packet.tiles45, even_register_packet.scale45, precomp_valid1);
+        }
 
-    // Cross-WG: wg1 loads tiles 4-8 for nxt_block0
-    if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
-        constexpr int kNumTiles = T::kHeadDim / T::kBlockKSmem;
-        if constexpr (!T::IsFP8) {
-            issue_K_load_bf16<4, kNumTiles, NEXT_EXTRA, T>(params, nxt_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[1],
-                idx_in_warpgroup, ori_block_max, precomp_ptr1, precomp_valid1,
-                pre_token_idx_b, nxt_block0 + 2, end_block_idx, extra_seqlen_k);
-        } else {
-            load_and_dequant_sparse_K_staged<4, kNumTiles, T, T::kV41FP8>(
-                params, sK, batch_idx, nxt_block0, seqlen_k,
-                /*buf_idx=*/kv_idx, &barriers_K0[0],
-                idx_in_warpgroup, ori_block_max, smem_valid_indices, 0,
-                prefetched_idx0);
+        // Sync with WG0: ensures WG0 doesn't overwrite sP0 before we read it.
+        NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sP0Ready);
+
+        // [BlockM=64 only] CTA-wide barrier for cross-wg SMEM visibility.
+        // Matches the __syncthreads() in wg0_subroutine after its arrive(sP0Ready).
+        // Also implicitly publishes wg1's sP1 store to wg0 for remote PV GEMM.
+        if constexpr (T::kBlockM == 64) {
+            __syncthreads();
+        }
+
+        // Cross-WG: wg1 loads tiles 4-8 for nxt_block0
+        if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
+            constexpr int kNumTiles = T::kHeadDim / T::kBlockKSmem;
+            if constexpr (!T::IsFP8) {
+                if constexpr (std::is_same_v<T, V32SingleTaskDecodeTraits>) {
+                    issue_K_load_bf16<4, kNumTiles, NEXT_EXTRA, T, true, true, true, true>(params, nxt_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[1],
+                        idx_in_warpgroup, ori_block_max, precomp_ptr1, precomp_valid1,
+                        pre_token_idx_b, nxt_block0 + 2, end_block_idx, extra_seqlen_k, &even_register_packet, &decoded45);
+                } else {
+                    issue_K_load_bf16<4, kNumTiles, NEXT_EXTRA, T, true, true, true, T::kV32FP8>(params, nxt_sK0, batch_idx, nxt_block0, seqlen_k, &barriers_K0[1],
+                        idx_in_warpgroup, ori_block_max, precomp_ptr1, precomp_valid1,
+                        pre_token_idx_b, nxt_block0 + 2, end_block_idx, extra_seqlen_k, &even_register_packet);
+                }
+            } else {
+                load_and_dequant_sparse_K_staged<4, kNumTiles, T, T::kV41FP8>(
+                    params, sK, batch_idx, nxt_block0, seqlen_k,
+                    /*buf_idx=*/kv_idx, &barriers_K0[0],
+                    idx_in_warpgroup, ori_block_max, smem_valid_indices, 0,
+                    prefetched_idx0);
+            }
         }
     }
 
@@ -3338,21 +3672,31 @@ __forceinline__ __device__ void wg1_subroutine(
         }
     }
 
-    // Remote PV GEMM: reads sP0 (ready via sP0Ready) and sV0R
-    warpgroup_cooperative_pv_gemm_remoteP<T>(sP0, sV0R, rO1, idx_in_warpgroup, wg_idx);
+    {
+        WgV32HighPacket<T> odd_register_packet{};
+        if constexpr (T::kV32FP8 && !IS_BLK0_LAST && !IS_BLK1_LAST) {
+            if (block_idx + 4 < end_block_idx) {
+                odd_register_packet = load_v32_high_register_packet<T>(
+                    precomp_ptr0, precomp_valid0, idx_in_warpgroup);
+            }
+        }
 
-    if constexpr (!T::IsFP8 && T::kBlockM == 128 && T::kUsePv4x2 &&
-                  T::CvtGemmSwzlLd &&
-                  std::is_same_v<typename T::InputT, cutlass::bfloat16_t> &&
-                  !IS_BLK0_LAST && !IS_BLK1_LAST) {
-        if (block_idx + 4 < end_block_idx) {
-            // Rendezvous after the old high-bank reader calls. The next payload
-            // does not alias either bank used by the following QK.
-            __ppu_barrier_sync(7, 256, 15u);
-            constexpr int kNumTiles = T::kHeadDim / T::kBlockKSmem;
-            issue_K_load_bf16<4, kNumTiles, NEXT_EXTRA, T, false, true, false>(params, cur_sK0, batch_idx, block_idx + 5, seqlen_k, &barriers_K1[1],
-                idx_in_warpgroup, ori_block_max, precomp_ptr0, precomp_valid0,
-                pre_token_idx, block_idx + 7, end_block_idx, extra_seqlen_k);
+        // Remote PV GEMM: reads sP0 (ready via sP0Ready) and sV0R
+        warpgroup_cooperative_pv_gemm_remoteP<T>(sP0, sV0R, rO1, idx_in_warpgroup, wg_idx);
+
+        if constexpr (!T::IsFP8 && T::kBlockM == 128 && T::kUsePv4x2 &&
+                      T::CvtGemmSwzlLd &&
+                      std::is_same_v<typename T::InputT, cutlass::bfloat16_t> &&
+                      !IS_BLK0_LAST && !IS_BLK1_LAST) {
+            if (block_idx + 4 < end_block_idx) {
+                // Rendezvous after the old high-bank reader calls. The next payload
+                // does not alias either bank used by the following QK.
+                __ppu_barrier_sync(7, 256, 15u);
+                constexpr int kNumTiles = T::kHeadDim / T::kBlockKSmem;
+                issue_K_load_bf16<4, kNumTiles, NEXT_EXTRA, T, false, true, false, T::kV32FP8>(params, cur_sK0, batch_idx, block_idx + 5, seqlen_k, &barriers_K1[1],
+                    idx_in_warpgroup, ori_block_max, precomp_ptr0, precomp_valid0,
+                    pre_token_idx, block_idx + 7, end_block_idx, extra_seqlen_k, &odd_register_packet);
+            }
         }
     }
 
@@ -3394,20 +3738,29 @@ template<int QArrivals>
 __forceinline__ __device__ void wg_init_copy_barriers(
     __mbarrier_t *barrier_Q, __mbarrier_t *barriers_K0, __mbarrier_t *barriers_K1) {
     if (threadIdx.x == 0) {
-        __mbarrier_init(barrier_Q, QArrivals);
+        FLASH_MLA_MBARRIER_INIT(barrier_Q, QArrivals);
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < 2; ++i) {
-            __mbarrier_init(&barriers_K0[i], 256);
-            __mbarrier_init(&barriers_K1[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K0[i], 256);
+            FLASH_MLA_MBARRIER_INIT(&barriers_K1[i], 256);
         }
     }
 }
+
+template<typename T, bool Paired = T::kV41PairedPipeline>
+struct SparseDecodeWGKernelParams {
+    using Type = Flash_fwd_mla_params;
+};
+template<typename T>
+struct SparseDecodeWGKernelParams<T, true> {
+    using Type = typename T::KernelParams;
+};
 
 // Both cache policies launch the original WG kernel. The paired policy
 // keeps its task scheduler and load pipeline, and shares the tile math above.
 template<typename T>
 __global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
-flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params params);
+flash_sparse_decode_wg_kernel(__grid_constant__ const typename SparseDecodeWGKernelParams<T>::Type params);
 
 namespace flashmla::dsa::v41 {
 using namespace cute;
@@ -3866,7 +4219,12 @@ sparse_wi_tile_driver(const typename T::Params &params, int m_block_idx) {
 
     bool cur_phase_Q = 0, cur_phase_K0 = 0, cur_phase_K1 = 0;
     // Copy the first Q
-    launch_sparse_decode_v41_q<T>(params, m_block_idx, sQ, tidx, warp_idx, barrier_Q);
+    int fused_q_position = 0;
+    if constexpr(T::kFusedNativeDecode) {
+        fused_q_position = T::template issue_q<T>(params, m_block_idx, sQ, tidx, warp_idx, barrier_Q);
+    } else {
+        launch_sparse_decode_v41_q<T>(params, m_block_idx, sQ, tidx, warp_idx, barrier_Q);
+    }
 
     // Copy K0 and K1
 
@@ -3939,6 +4297,9 @@ sparse_wi_tile_driver(const typename T::Params &params, int m_block_idx) {
         kernel_sleep_ns();
     }
     cur_phase_Q = (cur_phase_Q + 1) & 1;
+    if constexpr(T::kFusedNativeDecode) {
+        T::template finish_q<T>(params, sQ, tidx, fused_q_position);
+    }
 
     static_assert(!T::kCacheLastQ);
     Tensor rQ8 = make_tensor<InputT>(Shape<Shape<_2, _2, _2>, _1, _4>{});
@@ -4141,6 +4502,13 @@ sparse_wi_tile_driver(const typename T::Params &params, int m_block_idx) {
         pre_sink1 = __ldg(params.attn_sink + head_block_idx * T::BLOCK_SIZE_M + my_row + 8);
     }
     wg_reduce_softmax_sums<T>(rL, sL_reduction_wksp, my_row, warpgroup_idx, idx_in_warpgroup);
+    if constexpr(T::kFusedNativeDecode) {
+        if(!params.partial_output) {
+            using FusedConfig = typename T::FusedConfig;
+            FusedConfig::template store_output<T>(params, rO, plan, warpgroup_idx, idx_in_warpgroup);
+            return;
+        }
+    }
 
     // Apply attention sink: adjust rL to account for the sink term in the normalization denominator.
     // rL_adjusted = rL + exp2f(sink_log2 - sM[row])
@@ -4172,8 +4540,13 @@ sparse_wi_tile_driver(const typename T::Params &params, int m_block_idx) {
         if(threadIdx.x<num_valid_seq_q) {
             const int row=threadIdx.x;
             const float cur_L=sL_reduction_wksp[row];
-            static_cast<float*>(params.lse)[m_block_idx*T::kBlockM+row]=
-                (cur_L==0.0f || cur_L!=cur_L)?-INFINITY:log2f(cur_L)+sM(row);
+            if constexpr(T::kFusedNativeDecode) {
+                static_cast<float*>(params.lse)[m_block_idx*T::kBlockM+row]=
+                    (cur_L==0.0f || cur_L!=cur_L)?-INFINITY:(log2f(cur_L)+sM(row))*float(M_LN2);
+            } else {
+                static_cast<float*>(params.lse)[m_block_idx*T::kBlockM+row]=
+                    (cur_L==0.0f || cur_L!=cur_L)?-INFINITY:log2f(cur_L)+sM(row);
+            }
         }
         __syncthreads();
         store_o<T,false>(rO,gOAccum,rL,sO_addr,num_valid_seq_q,warpgroup_idx,idx_in_warpgroup);
@@ -4306,8 +4679,9 @@ struct SparseDecodeV41ScopeTraits : T {
     static constexpr bool kFP4Cache=FP4;
 };
 
+template<typename TileParams>
 __forceinline__ __device__ SparseDecodeV41CacheParams sparse_decode_v41_cache_scope(
-        const SparseDecodeV41TileParams &params,int block_idx) {
+        const TileParams &params,int block_idx) {
     const bool extra=block_idx*32>=params.main_padded_length;
     SparseDecodeV41CacheParams scope{};
     scope.kv=extra?params.extra_kv:params.kv;
@@ -4589,7 +4963,7 @@ __forceinline__ __device__ bool sparse_decode_v41_row_allvalid_scan32(
 
 template<typename T, bool FullLengths = false>
 __forceinline__ __device__ bool sparse_decode_v41_task_allvalid(
-        const Flash_fwd_params &p,const SparseDecodeV41TileParams &task) {
+        const typename T::KernelParams &p,const typename T::Params &task) {
     static_assert(!FullLengths || (T::kLengthGuardAllowed && T::kTaskAllValidGuard));
     constexpr int kWarps=T::NUM_THREADS/32;
     constexpr size_t flags_base=(sizeof(typename T::SharedMemoryPlan)+alignof(int)-1)
@@ -4651,8 +5025,8 @@ __forceinline__ __device__ bool sparse_decode_v41_task_allvalid(
     return __builtin_ppu_to_uniform_b32(task_valid)!=0;
 }
 template<typename T>
-__forceinline__ __device__ SparseDecodeV41TileParams make_sparse_decode_v41_task(
-    const Flash_fwd_params &p,const int4 &schedule,int first_split,int batch,int query) {
+__forceinline__ __device__ typename T::Params make_sparse_decode_v41_task(
+    const typename T::KernelParams &p,const int4 &schedule,int first_split,int batch,int query) {
     const int main_length=p.topk_len_ptr?__ldg(p.topk_len_ptr+batch):p.topk;
     const int extra_length=p.extra_topk>=0
         ?(p.extra_topk_len_ptr?__ldg(p.extra_topk_len_ptr+batch):p.extra_topk):0;
@@ -4663,7 +5037,7 @@ __forceinline__ __device__ SparseDecodeV41TileParams make_sparse_decode_v41_task
     const bool no_split=start==0 && end==total/32;
     const int split=p.num_splits_ptr[batch]+(batch==schedule.x?first_split:0);
 
-    SparseDecodeV41TileParams task{};
+    typename T::Params task{};
     task.s_q=1; task.s_kv=p.num_blocks*p.page_block_size;
     task.h_q=p.ngroups; task.d_qk=p.d;
     task.topk=total; task.sm_scale_div_log2=p.scale_softmax_log2;
@@ -4693,14 +5067,22 @@ __forceinline__ __device__ SparseDecodeV41TileParams make_sparse_decode_v41_task
             +int64_t(query)*p.ngroups*T::kHeadDimV;
         task.lse=static_cast<float*>(p.softmax_lseaccum_ptr)+int64_t(split)*p.seqlen_q+int64_t(query)*p.ngroups;
     }
+    if constexpr(T::kFusedNativeDecode) {
+        task.fused=&p.fused;
+        task.token_idx=batch;
+        task.real_heads=128;
+        task.h_kv=1; task.d_v=p.d_v; task.sm_scale=p.scale_softmax;
+        task.q=const_cast<cutlass::bfloat16_t*>(static_cast<const cutlass::bfloat16_t*>(p.fused.q))
+            +int64_t(batch)*p.fused.stride_q_s_q;
+    }
     return task;
 }
 
 template<typename T, bool FullLengths = false>
 __forceinline__ __device__ void run_sparse_decode_v41_task(
-        const Flash_fwd_params &p,const int4 &schedule,int first_split,
+        const typename T::KernelParams &p,const int4 &schedule,int first_split,
         int batch,int query,int head_tile) {
-    SparseDecodeV41TileParams task = make_sparse_decode_v41_task<T>(
+    typename T::Params task = make_sparse_decode_v41_task<T>(
         p,schedule,first_split,batch,query);
     if constexpr(T::kTaskAllValidGuard) {
         const bool task_allvalid=sparse_decode_v41_task_allvalid<T,FullLengths>(p,task);
@@ -4727,7 +5109,7 @@ __forceinline__ __device__ void run_sparse_decode_v41_task(
 
 struct SparseDecodeV41Scheduler {
     template<typename T>
-    static __forceinline__ __device__ void run(const Flash_fwd_params &p) {
+    static __forceinline__ __device__ void run(const typename T::KernelParams &p) {
         const int partition=blockIdx.z;
         const int tile=blockIdx.x;
         const int head_tiles=p.ngroups/T::kBlockM;
@@ -4747,7 +5129,7 @@ struct SparseDecodeV41Scheduler {
 
 struct SparseDecodeV41DirectScheduler {
     template<typename T>
-    static __forceinline__ __device__ void run(const Flash_fwd_params &p) {
+    static __forceinline__ __device__ void run(const typename T::KernelParams &p) {
         const int64_t ordinal=int64_t(blockIdx.z);
         const int tile=blockIdx.x;
         const int head_tiles=p.ngroups/T::kBlockM;
@@ -4782,7 +5164,7 @@ struct SparseDecodeV41DirectScheduler {
 
 struct SparseDecodeV41BoundedPrefixScheduler {
     template<typename T>
-    static __forceinline__ __device__ void run(const Flash_fwd_params &p) {
+    static __forceinline__ __device__ void run(const typename T::KernelParams &p) {
         const int64_t ordinal=int64_t(blockIdx.z);
         const int tile=blockIdx.x;
         const int head_tiles=p.ngroups/T::kBlockM;
@@ -4830,7 +5212,7 @@ struct SparseDecodeV41BoundedPrefixScheduler {
 };
 
 template<typename T>
-void launch_sparse_decode_wg_v41_main(Flash_fwd_params &p,cudaStream_t stream) {
+void launch_sparse_decode_wg_v41_main(typename T::KernelParams &p,cudaStream_t stream) {
     auto kernel=&::flash_sparse_decode_wg_kernel<T>;
     constexpr size_t bytes=std::max(sizeof(typename T::SharedMemoryPlan),sizeof(typename T::SharedMemoryOutPut));
     static_assert(bytes==262144 && sizeof(typename T::SharedMemoryPlan)==248880);
@@ -4987,7 +5369,7 @@ void launch_sparse_decode_wg_v41(Flash_fwd_params &p,cudaStream_t stream) {
 // expresses causal masking via indices, not via traditional causal mask path.
 template<typename T>
 __global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
-flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params params) {
+flash_sparse_decode_wg_kernel(__grid_constant__ const typename SparseDecodeWGKernelParams<T>::Type params) {
     if constexpr (T::kV41PairedPipeline) {
         static_assert(T::kDecode && T::Arch_value == 89 && T::kUsePairedCubes && T::kHeadDim == 512);
         using Scheduler = typename T::Scheduler;
@@ -5005,7 +5387,14 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params param
     const int m_block_idx = blockIdx.x;
     const int k_head_idx = blockIdx.y;
     // Keep the parent's metadata identity; child parity changes only batch ownership.
-    const int partition_idx = blockIdx.z / T::kMetadataStripeFactor;
+    constexpr bool single_task = std::is_same_v<T, V32SingleTaskDecodeTraits>;
+    int partition_idx = blockIdx.z / T::kMetadataStripeFactor;
+    int task_batch_idx = -1;
+    if constexpr (single_task) {
+        static_assert(T::kV32FP8 && T::kMetadataStripeFactor == 1);
+        // CTA-uniform resolution/exit before shared-memory barrier initialization.
+        if (!resolve_v32_single_task(params, blockIdx.z, partition_idx, task_batch_idx)) return;
+    }
     const int metadata_stripe_idx = blockIdx.z % T::kMetadataStripeFactor;
     const int warpgroup_idx = __builtin_ppu_to_uniform_b32(threadIdx.x / 256);
     const int idx_in_warpgroup = threadIdx.x % 256;
@@ -5074,7 +5463,8 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params param
 
     // Descriptor begin/end stay unchanged: they still identify partial K ranges
     // and the original begin_n_split_idx. Only the first owned batch is shifted.
-    const int first_batch_idx = begin_idx + metadata_stripe_idx;
+    const int first_batch_idx = single_task ? task_batch_idx : begin_idx + metadata_stripe_idx;
+    const int owned_end_idx = single_task ? task_batch_idx : end_idx;
     if constexpr (T::kMetadataStripeFactor > 1) {
         // CTA-uniform exit before any Q load for an empty child stripe.
         if (first_batch_idx > end_idx || first_batch_idx >= params.b) return;
@@ -5084,7 +5474,7 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params param
 
 #pragma unroll 1
 #pragma clang loop licm(disable)
-    for (int batch_idx = first_batch_idx; batch_idx <= end_idx;
+    for (int batch_idx = first_batch_idx; batch_idx <= owned_end_idx;
          batch_idx += T::kMetadataStripeFactor) {
         constexpr int kBlockN = T::kBlockN;
         const int n_split_idx = batch_idx == begin_idx ? begin_n_split_idx : 0;
@@ -5330,6 +5720,14 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params param
                     &pre_token_idx1, extra_seqlen_k, precomp_valid1, init_load_extra);
             }
 
+            WgV32LowPacket<T> first_register_packet{};
+            if constexpr (T::kV32FP8) {
+                if (start_block_idx + 2 < end_block_idx) {
+                    first_register_packet = load_v32_low_register_packet<T>(
+                        precomp_ptr0, precomp_valid0, idx_in_warpgroup);
+                }
+            }
+
             #define LAUNCH_WG0_SUBROUTINE(IS_BLK0_LAST, IS_BLK1_LAST, NEXT_EXTRA)    \
                 wg0_subroutine<T, IS_BLK0_LAST, IS_BLK1_LAST, NEXT_EXTRA>(                \
                 gmem_tiled_copy_K, tKgK, sQ, sK, sV_direct, cur_sK0, cur_sK1, nxt_sK0, sP0, sP1, sM, sScale0, sScale1, rQ8, \
@@ -5340,7 +5738,7 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params param
                 T::IsFP8 ? nullptr : &pre_token_idx0,                                \
                 T::IsFP8 ? nullptr : &pre_token_idx1,                                \
                 extra_seqlen_k,                                                      \
-                precomp_ptr0, precomp_ptr1, precomp_valid0, precomp_valid1);          \
+                precomp_ptr0, precomp_ptr1, precomp_valid0, precomp_valid1, first_register_packet); \
 
             int block_idx = start_block_idx;
             // 3-phase loop: NEXT_EXTRA controls prefetch/compute_addr cache selection
@@ -5572,7 +5970,7 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params param
                 }
             }
 
-            if (batch_idx + T::kMetadataStripeFactor <= end_idx) {
+            if (batch_idx + T::kMetadataStripeFactor <= owned_end_idx) {
                 // Skip mbarrier reinit: barrier phases are consistent across batches.
                 // store_o<T, true> writes directly to GMEM, no sO_addr SMEM race.
                 launch_q_copy<T>(params, batch_idx + T::kMetadataStripeFactor, m_block_idx, k_head_idx, sQ, tidx, warp_idx, barrier_Q);
@@ -5614,7 +6012,7 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params param
 
             store_o<T, false>(rO, gOAccum, output_norm, sO_addr, num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
 
-            if (batch_idx + T::kMetadataStripeFactor <= end_idx) {
+            if (batch_idx + T::kMetadataStripeFactor <= owned_end_idx) {
                 // Keep mbarrier reinit for split path (store_o<T,false> uses sO_addr)
                 wg_init_copy_barriers<32 * (T::kBlockM / T::kBlockMPerLoad)>(barrier_Q, barriers_K0, barriers_K1);
                 __syncthreads();
@@ -5627,11 +6025,11 @@ flash_sparse_decode_wg_kernel(__grid_constant__ const Flash_fwd_mla_params param
         if constexpr (T::kMetadataStripeFactor > 1) {
             // A child's last batch may be end_idx-1. Do not prefetch or reset
             // phases for the other child, or retain an unmatched async Q copy.
-            if (batch_idx + T::kMetadataStripeFactor <= end_idx)
+            if (batch_idx + T::kMetadataStripeFactor <= owned_end_idx)
                 __syncthreads();
         } else {
             // Keep the original generic image's exact terminal condition.
-            if (batch_idx != end_idx)
+            if (batch_idx != owned_end_idx)
                 __syncthreads();
         }
     }

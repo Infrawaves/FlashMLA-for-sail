@@ -1,7 +1,6 @@
 #pragma once
 #include "ppu/sparse_native_fp8_attention.cuh"
 #include "common.h"
-#include "sparse_native_fp8_config.h"
 #include <cmath>
 #include <limits>
 #include <variant>
@@ -287,6 +286,34 @@ struct Request {
     }
 };
 
+inline void prepare_native_fp8_profiling_params(ppu::fmha::FmhaProfParam &profiling_params,
+                                              const Request &request, bool prefill) {
+    if (!ppu::fmha::ProfilingInterface::Instance().get_op_info())
+        return;
+    const auto &params = request.params;
+    std::string topk_len_str;
+    if (params.lengths) {
+        cudaStreamCaptureStatus capture_status;
+        cudaStreamIsCapturing(params.stream, &capture_status);
+        if (capture_status != cudaStreamCaptureStatusNone) {
+            GraphCaptureModeSuspender protector(cudaStreamCaptureModeRelaxed);
+            // Read profiling parameters on a side stream to avoid synchronizing the capture stream.
+            cudaStream_t side_stream;
+            if (cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking) == cudaSuccess) {
+                topk_len_str = profiling_params.nvtx_param2str<int>(
+                    params.lengths, params.queries, side_stream);
+                cudaStreamDestroy(side_stream);
+            }
+        } else {
+            topk_len_str = profiling_params.nvtx_param2str<int>(
+                params.lengths, params.queries, params.stream);
+        }
+    }
+    profiling_params.set_flash_attn_sparse_native_fp8_params(
+        prefill, params.qbf, params.heads, params.dim, sparse_native_fp8::ValueDim,
+        params.queries, params.kvrows, params.width, bool(params.sink), topk_len_str);
+}
+
 inline void execute_decode(AttentionParams params, const at::Tensor &out, const at::Tensor &lse,
                            const at::Tensor &maxima = at::Tensor()) {
     using namespace sparse_native_fp8;
@@ -386,6 +413,10 @@ std::vector<at::Tensor> sparse_quantized_fwd(
     constexpr int h_kv = 1;
     const bool kv_is_bf16 = kv.scalar_type() == torch::kBFloat16;
     auto stream = launch.stream;
+    ppu::fmha::FmhaProfParam fmha_prof_params;
+    prepare_native_fp8_profiling_params(fmha_prof_params, request, true);
+    auto &profiler = ppu::fmha::ProfilingInterface::Instance();
+    profiler.instrument(true, fmha_prof_params);
     at::Tensor kv_fp8 = kv;
     auto lengths = topk_length;
     if (kv_is_bf16 && s_q > 0) {
@@ -401,15 +432,20 @@ std::vector<at::Tensor> sparse_quantized_fwd(
     launch.kv = kv_fp8.data_ptr();
     launch.lengths = get_optional_tensor_ptr<int>(lengths);
     launch.trusted_full_topk = trusted_full_topk;
-    // Small full-head grids can amortize at least four key partitions and merge.
+    // On small grids, four or more key partitions pay for the final merge.
+    // The D576 decode loader supports packed H64 queries and up to 2048 keys.
+    const bool split_shape = (d_qk == 512 && h_q % 64 == 0) ||
+        (d_qk == 576 && h_q == 64 && launch.qst == h_q * d_qk &&
+         topk <= flashmla::sparse_native_fp8::MaxTopk);
     const bool split_prefill =
-        s_q > 0 && d_qk == 512 && h_q % 64 == 0 && !launch.qbf && !kv_is_bf16 &&
+        s_q > 0 && split_shape && !launch.qbf && !kv_is_bf16 &&
         flashmla::sparse_native_fp8::choose_splits(s_q, h_q, topk, launch.compute_units) >= 4;
     if (split_prefill)
         execute_decode(launch, request.output, request.lse,
                        compute_aux ? request.maxima : at::Tensor());
     else
         run_sparse_prefill_fp8_fwd(launch);
+    profiler.instrument(false, fmha_prof_params);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {request.output, request.maxima, request.lse};
 }
@@ -422,7 +458,12 @@ std::vector<at::Tensor> sparse_quantized_decode_fwd(
     using namespace flashmla::quantized_attention;
     Request request(q, kv, indices, sm_scale, quantization.value_or(Config{}), d_v, sink, lengths,
                     out);
+    ppu::fmha::FmhaProfParam fmha_prof_params;
+    prepare_native_fp8_profiling_params(fmha_prof_params, request, false);
+    auto &profiler = ppu::fmha::ProfilingInterface::Instance();
+    profiler.instrument(true, fmha_prof_params);
     execute_decode(request.params, request.output, request.lse);
+    profiler.instrument(false, fmha_prof_params);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {request.output, request.lse};
 }

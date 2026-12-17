@@ -16,8 +16,187 @@ template<typename T, bool IsFP8, int Headdim, int Headdim_V,
          bool IsV41FP8, bool IsExtraFP4 = false>
 void run_sparse_decode_fwd_dispatch(Flash_fwd_params &params, cudaStream_t stream);
 void get_mla_metadata_func(Mla_metadata_params &params, cudaStream_t stream);
+void run_flash_sparse_decode_wg_kernel_v32_fp8(Flash_fwd_params &params, cudaStream_t stream);
 
-static std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, std::optional<at::Tensor>>
+static bool use_v32_packed_wg(const Flash_fwd_params &p, bool is_m890) {
+    constexpr int64_t max_int = std::numeric_limits<int>::max();
+    constexpr int64_t max_offset = std::numeric_limits<int64_t>::max();
+    if (!is_m890 || p.d != 576 || p.d_v != 512 || p.ngroups != 128 ||
+        p.h != 1 || p.h_h_k_ratio != 1 || p.b <= 0 || p.q_orig <= 0 ||
+        int64_t(p.seqlen_q) != int64_t(p.q_orig) * 128 ||
+        p.num_sm_parts <= 0 || p.num_sm_parts > 65535 ||
+        p.extra_topk >= 0 || p.extra_k_ptr || p.extra_indices_ptr || p.extra_topk_len_ptr ||
+        !flashmla::dsa::sparse_decode_m128_index_tiles_supported(p) || p.topk > max_int - 127 ||
+        p.num_blocks <= 0 || p.page_block_size <= 0 ||
+        (p.page_block_size & (p.page_block_size - 1)) != 0)
+        return false;
+
+    const auto aligned16 = [](const void *ptr) {
+        return ptr && (reinterpret_cast<uintptr_t>(ptr) & uintptr_t{15}) == 0;
+    };
+    if (!aligned16(p.q_ptr) || !aligned16(p.o_ptr) || !aligned16(p.k_ptr) ||
+        !p.indices_ptr || !p.tile_scheduler_metadata_ptr || !p.num_splits_ptr ||
+        p.k_row_stride != 656 || p.k_batch_stride < int64_t(p.page_block_size) * 656 ||
+        p.k_batch_stride % 16 != 0 ||
+        p.q_row_stride < 576 || p.q_row_stride > max_int || p.q_row_stride % 8 != 0 ||
+        p.q_batch_stride <= 0 || p.q_batch_stride % 8 != 0 ||
+        p.o_row_stride < 512 || p.o_row_stride % 8 != 0 ||
+        p.o_batch_stride <= 0 || p.o_batch_stride % 8 != 0 ||
+        p.indices_batch_stride < 0 || p.indices_row_stride < 0)
+        return false;
+
+    // Split-output indexing remains int32 even when cache addresses are wide.
+    if ((int64_t(p.b) + p.num_sm_parts) * p.seqlen_q > max_int / 512)
+        return false;
+    const auto span_fits = [](int batches, int rows, int64_t batch_stride,
+                              int64_t row_stride, int64_t width, int64_t limit) {
+        if (row_stride > 0 && int64_t(rows - 1) > (limit - width) / row_stride)
+            return false;
+        const int64_t row_span = int64_t(rows - 1) * row_stride + width;
+        return batch_stride == 0 || int64_t(batches - 1) <= (limit - row_span) / batch_stride;
+    };
+    return span_fits(p.num_blocks, p.page_block_size, p.k_batch_stride, 656, 656, max_offset) &&
+           span_fits(p.b, p.seqlen_q, p.q_batch_stride, p.q_row_stride, 576, max_offset / 2) &&
+           span_fits(p.b, p.seqlen_q, p.o_batch_stride, p.o_row_stride, 512, max_offset / 2) &&
+           span_fits(p.b, p.q_orig, p.indices_batch_stride, p.indices_row_stride, p.topk, max_offset / 4);
+}
+
+namespace flashmla::dsa::v41 {
+void run_h8_fp8_fp4_direct(Flash_fwd_params &, cudaStream_t);
+}
+
+static int v41_h8_direct_parts(const Flash_fwd_params &p) {
+    constexpr int kMainPage = 128;
+    constexpr int kExtraPage = 64;
+    if (p.ngroups != 8 || p.h != 1 || p.d != 512 || p.d_v != 512 ||
+        p.topk != kMainPage || p.extra_topk != 512 ||
+        p.page_block_size != kMainPage || p.extra_page_block_size != kExtraPage ||
+        p.k_batch_stride != kMainPage * 528 || p.extra_k_batch_stride != kExtraPage * 288 ||
+        p.num_blocks <= 0 || p.extra_num_blocks <= 0 || p.q_orig <= 0)
+        return 0;
+
+    const auto aligned = [](const void *ptr) {
+        return (reinterpret_cast<uintptr_t>(ptr) & uintptr_t{15}) == 0;
+    };
+    const auto aligned_qo_strides = [](int64_t batch_stride, int64_t row_stride) {
+        return batch_stride > 0 && batch_stride % 8 == 0 &&
+               row_stride >= 512 && row_stride % 8 == 0 &&
+               row_stride <= std::numeric_limits<int>::max();
+    };
+    if (!aligned(p.q_ptr) || !aligned(p.o_ptr) || !aligned(p.k_ptr) || !aligned(p.extra_k_ptr) ||
+        !aligned_qo_strides(p.q_batch_stride, p.q_row_stride) ||
+        !aligned_qo_strides(p.o_batch_stride, p.o_row_stride))
+        return 0;
+
+    const auto *device = at::cuda::getCurrentDeviceProperties();
+    if (device->major != 8 || device->minor != 9) return 0;
+    const int parts = 2 * get_num_sm_parts(p.ngroups, p.h, p.b, /*is_sparse_attn=*/true);
+    const int64_t queries = int64_t(p.b) * p.q_orig;
+    return parts > 0 && queries >= parts && queries <= std::numeric_limits<int>::max() ? parts : 0;
+}
+
+namespace flashmla::dsa::hs64 {
+bool supports_v41_packed_flat_mtp(const Flash_fwd_params &, int extra_bytes);
+void run_v41_packed_page_decode(Flash_fwd_params &, cudaStream_t, bool sm80);
+void run_legacy_int8_decode(Flash_fwd_params &, cudaStream_t);
+}
+
+static bool use_sm80_legacy_int8_hs64(const Flash_fwd_params &p) {
+    constexpr int kLegacyInt8PageSize = 64;
+    const auto *device = at::cuda::getCurrentDeviceProperties();
+    const bool fixed_case = p.b == 64 && p.topk == 640;
+    const int cache_bytes = p.d == 576 ? 656 : 584;
+    const auto aligned = [](const void *ptr) {
+        return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0;
+    };
+    return device->major == 8 && device->minor == 0 && fixed_case &&
+        p.q_orig == 1 && p.ngroups == 64 && p.h == 1 && p.seqlen_q == 64 &&
+        (p.d == 512 || p.d == 576) && p.d_v == 512 &&
+        p.extra_topk < 0 && !p.topk_len_ptr && !p.attn_sink_ptr && p.num_sm_parts > 0 &&
+        p.page_block_size == kLegacyInt8PageSize && p.num_blocks > 0 &&
+        p.k_batch_stride == kLegacyInt8PageSize * cache_bytes &&
+        uint64_t(p.num_blocks) * p.k_batch_stride <= std::numeric_limits<uint32_t>::max() &&
+        p.q_row_stride == p.d && p.q_batch_stride == 64 * p.d &&
+        p.o_row_stride == p.d_v && p.o_batch_stride == 64 * p.d_v &&
+        aligned(p.q_ptr) && aligned(p.k_ptr) && aligned(p.o_ptr);
+}
+
+template<bool ExtraFP4 = true>
+static bool use_v41_packed_h64(const Flash_fwd_params &p) {
+    constexpr int extra_bytes = ExtraFP4 ? 288 : 528;
+    const bool fixed_window = p.topk == 128 && p.page_block_size == 128;
+    const bool ragged_window = p.topk == 256 && p.page_block_size == 256;
+    if ((!fixed_window && !ragged_window) || p.ngroups != 64 || p.h != 1 ||
+        p.num_blocks <= 0 || p.extra_num_blocks <= 0 ||
+        p.d != 512 || p.d_v != 512 || p.extra_topk != 512 || p.extra_page_block_size != 64 ||
+        p.k_batch_stride != p.page_block_size * 528 || p.extra_k_batch_stride != 64 * extra_bytes ||
+        p.b <= 0 || p.b > 65535 || p.num_sm_parts <= 0)
+        return false;
+
+    const auto aligned = [](const void *ptr) { return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0; };
+    const auto max_stride = std::numeric_limits<int>::max();
+    if (!aligned(p.q_ptr) || !aligned(p.o_ptr) || !aligned(p.k_ptr) || !aligned(p.extra_k_ptr) ||
+        p.q_batch_stride <= 0 || p.q_batch_stride % 8 != 0 ||
+        p.q_row_stride < p.d || p.q_row_stride > max_stride || p.q_row_stride % 8 != 0 ||
+        p.indices_batch_stride < 0 || p.indices_row_stride < 0 || p.indices_row_stride > max_stride ||
+        p.extra_indices_batch_stride < 0 || p.extra_indices_row_stride < 0 || p.extra_indices_row_stride > max_stride)
+        return false;
+
+    const auto *device = at::cuda::getCurrentDeviceProperties();
+    if (device->major == 8 && device->minor == 0) {
+        return ExtraFP4 && fixed_window && p.q_orig == 1 && p.b >= 40 &&
+               !p.topk_len_ptr && !p.extra_topk_len_ptr &&
+               p.o_batch_stride > 0 && p.o_batch_stride % 8 == 0 &&
+               p.o_row_stride >= p.d_v && p.o_row_stride <= max_stride && p.o_row_stride % 8 == 0;
+    }
+    const int sm_count = device->multiProcessorCount;
+    if (device->major != 8 || device->minor != 9 || sm_count != 39) return false;
+    const bool fixed_lengths = fixed_window && !p.topk_len_ptr &&
+        !p.extra_topk_len_ptr && !p.attn_sink_ptr;
+    if constexpr (ExtraFP4) {
+        if (p.q_orig == 2) {
+            // Only the flat view is enabled for Sq2. Keep the ordinary split
+            // path when Q, O, or either index tensor cannot be flattened.
+            // With a fixed 128+512 window, the B8 schedule already assigns
+            // each query its full KV range. Use the packed kernel and skip combine.
+            const bool small_fixed_batch = p.b == 8 && fixed_lengths;
+            return (int64_t(p.b) * p.q_orig >= 2 * sm_count || small_fixed_batch) &&
+                   p.o_row_stride >= p.d_v && p.o_row_stride <= max_stride && p.o_row_stride % 8 == 0 &&
+                   flashmla::dsa::hs64::supports_v41_packed_flat_mtp(p, extra_bytes);
+        }
+    }
+    if (p.q_orig != 1)
+        return fixed_window && (p.q_orig == 3 || p.q_orig == 4 || p.q_orig == 5) &&
+               int64_t(p.b) * p.q_orig >= 2 * sm_count;
+
+    // At B64 the split scheduler groups complete queries on the same CTA.
+    // Assign each query its own CTA in the existing packed kernel.
+    const bool small_fixed_batch = ExtraFP4 && p.b == 64 && fixed_lengths &&
+        p.seqlen_q == 64 && p.o_batch_stride > 0 && p.o_batch_stride % 8 == 0 &&
+        p.o_row_stride >= p.d_v && p.o_row_stride <= max_stride && p.o_row_stride % 8 == 0;
+    return p.b >= 2 * sm_count || small_fixed_batch;
+}
+
+static bool use_v41_packed_fp8_extra_h64(const Flash_fwd_params &p) {
+    const int sq = p.q_orig;
+    if (!(sq == 1 || sq == 3 || sq == 4 || sq == 5) || p.b <= 0 || p.b > 65535 / sq ||
+        p.seqlen_q != 64 * sq ||
+        p.o_row_stride < p.d_v || p.o_row_stride > std::numeric_limits<int>::max() ||
+        p.o_row_stride % 8 != 0 || !use_v41_packed_h64<false>(p))
+        return false;
+    if (sq == 1) return true;
+    const auto affine = [](int64_t batch_pitch, int64_t row_pitch, int rows) {
+        return batch_pitch > 0 && row_pitch > 0 &&
+               batch_pitch % rows == 0 && batch_pitch / rows == row_pitch;
+    };
+    return affine(p.q_batch_stride, p.q_row_stride, sq * 64) &&
+           affine(p.o_batch_stride, p.o_row_stride, sq * 64) &&
+           affine(p.indices_batch_stride, p.indices_row_stride, sq) &&
+           affine(p.extra_indices_batch_stride, p.extra_indices_row_stride, sq);
+}
+
+static std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, std::optional<at::Tensor>,
+                  std::optional<at::Tensor>, std::optional<at::Tensor>>
 sparse_attn_decode_interface(
     at::Tensor &q,                               // batch_size x seqlen_q_ori x num_heads_ori x head_size
     const at::Tensor &kv,                        // num_blocks x page_block_size x num_heads_k x head_size
@@ -32,7 +211,15 @@ sparse_attn_decode_interface(
     const std::optional<at::Tensor> &extra_topk_length,   // batch_size
     const float softmax_scale,
     const std::optional<at::Tensor> &out_,                // batch_size x seqlen_q_ori x num_heads_ori x head_size_v
-    const bool enable_batch_invariant
+    const bool enable_batch_invariant,
+    // HS64-specific scheduler cache, carried on the Python-side
+    // FlashMLASchedMeta object alongside tile_scheduler_metadata/num_splits.
+    // In:  the tensors produced by a previous call sharing this scheduler
+    //      object (std::nullopt on the first layer).
+    // Out: the 128-token HS64 schedule and its num_splits, so the next layer
+    //      reuses them instead of recomputing (see the HS64 branch below).
+    std::optional<at::Tensor> &hs64_tile_scheduler_metadata,
+    std::optional<at::Tensor> &hs64_num_splits
 ) {
     // Packed caches include scale/RoPE storage beyond D. Only the flat,
     // dimension-matched encoding dispatches to the quantized compute backend.
@@ -41,7 +228,8 @@ sparse_attn_decode_interface(
         auto result = flashmla::quantized_attention::paged_attention(q, kv, head_size_v,
             indices, softmax_scale, attn_sink, topk_length, extra_kv, extra_indices,
             extra_topk_length, out_, enable_batch_invariant);
-        return {result[0], result[1], tile_scheduler_metadata, num_splits};
+        return {result[0], result[1], tile_scheduler_metadata, num_splits,
+                hs64_tile_scheduler_metadata, hs64_num_splits};
     }
 
     bool is_fp8 = (kv.dtype() == torch::kFloat8_e4m3fn ||
@@ -103,8 +291,11 @@ sparse_attn_decode_interface(
         }
 
         const auto *dprops = at::cuda::getCurrentDeviceProperties();
-        const int logical_sm_count = std::string(dprops->name).find("810E") != std::string::npos ? 20 : dprops->multiProcessorCount;
-        const int q_aware_parts = std::max(logical_sm_count / std::max(int(sizes[1]), 1), 1);
+        const bool is_810e = std::string(dprops->name).find("810E") != std::string::npos;
+        const int logical_sm_count = is_810e ? 20 : dprops->multiProcessorCount;
+        const int q_aware_parts = is_810e && is_fp8 && kv.size(3) == 584 && sizes[1] <= logical_sm_count
+            ? num_sm_parts
+            : std::max(logical_sm_count / std::max(int(sizes[1]), 1), 1);
         num_sm_parts = enable_batch_invariant ? 1 : std::min(num_sm_parts, q_aware_parts);
 
         auto options = q.options().dtype(torch::kInt32);
@@ -204,6 +395,9 @@ sparse_attn_decode_interface(
         TORCH_CHECK(extra_kv->stride(-1) == 1,
                     "BF16 extra_kv must have contiguous head dimension");
     }
+    // Match the fused SM80 path's encoding convention for packed KV.
+    const bool v41_float_kv = is_fp8 &&
+        (cc_major != 8 || cc_minor != 0 || resolve_v41_float_kv(kv, extra_kv));
 
     const int topk = indices.size(-1);
     CHECK_DEVICE(indices);
@@ -241,6 +435,9 @@ sparse_attn_decode_interface(
                 .reshape({batch_size, seqlen_q, num_heads, head_size_v});
         KU_CHECK_CONTIGUOUS(out);
         KU_CHECK_DEVICE(out);
+        TORCH_CHECK(!(cc_major == 8 && cc_minor == 9 && is_fp8 && !is_v41_fp8 && head_size == 512) ||
+                    (reinterpret_cast<uintptr_t>(out.data_ptr()) & uintptr_t{15}) == 0,
+                    "V4 FP8 out must have a 16-byte-aligned base address");
     } else {
         out = torch::empty({batch_size, seqlen_q, num_heads, head_size_v}, opts);
     }
@@ -258,6 +455,7 @@ sparse_attn_decode_interface(
     params.h_h_k_ratio = num_heads / num_heads_k;
     params.ngroups = ngroups;
     params.is_causal = false;
+    params.v41_float_kv = v41_float_kv;
     params.topk = topk;
 
     params.d = head_size;
@@ -364,33 +562,128 @@ sparse_attn_decode_interface(
     CHECK_CONTIGUOUS(num_splits.value());
     params.num_splits_ptr = num_splits->data_ptr<int>();
 
-    at::Tensor hs64_metadata, hs64_num_splits;
-    if (is_v41_fp8 &&
+    const auto dense_vector = [&](const std::optional<at::Tensor> &t, int size) {
+        return !t || (t->device() == q.device() && t->is_contiguous() && t->numel() == size);
+    };
+    const int h8_direct_parts = !enable_batch_invariant && is_v41_fp8 && is_extra_fp4 &&
+        ngroups == 8 && !topk_length && !extra_topk_length &&
+        kv.device() == q.device() && extra_kv->device() == q.device() && out.device() == q.device() &&
+        indices.device() == q.device() && extra_indices && extra_indices->device() == q.device() &&
+        extra_indices->scalar_type() == torch::kInt32 && extra_indices->dim() == 3 &&
+        extra_indices->size(0) == batch_size && extra_indices->size(1) == seqlen_q_ori &&
+        extra_indices->stride(-1) == 1 && dense_vector(attn_sink, ngroups)
+        ? v41_h8_direct_parts(params) : 0;
+    // Contiguous token rows can use 128-token pages without moving cache bytes.
+    const int64_t alias_tokens = int64_t(num_blocks) * page_block_size;
+    const bool page_alias = !enable_batch_invariant && is_v41_fp8 && is_sm89_or_newer() && ngroups == 64 &&
+        !topk_length && !extra_topk_length &&
+        (page_block_size == 32 || page_block_size == 64 || page_block_size == 256) && params.topk == 128 &&
+        params.extra_topk == 512 && params.extra_page_block_size == 64 &&
+        params.k_batch_stride == int64_t(page_block_size) * 528 && params.v_batch_stride == params.k_batch_stride &&
+        alias_tokens > 0 && alias_tokens % 128 == 0 && alias_tokens / 128 <= std::numeric_limits<int>::max();
+    if (page_alias) {
+        params.num_blocks = alias_tokens / 128;
+        params.page_block_size = 128;
+        params.k_batch_stride = 128 * 528;
+        params.v_batch_stride = params.k_batch_stride;
+    }
+    const bool packed_h64 = !enable_batch_invariant && is_v41_fp8 && is_extra_fp4 &&
+        kv.device() == q.device() && extra_kv->device() == q.device() && out.device() == q.device() &&
+        indices.device() == q.device() && extra_indices && extra_indices->device() == q.device() &&
+        extra_indices->dim() == 3 &&
+        extra_indices->size(0) == batch_size && extra_indices->size(1) == seqlen_q_ori &&
+        extra_indices->stride(-1) == 1 &&
+        dense_vector(topk_length, batch_size) && dense_vector(extra_topk_length, batch_size) &&
+        dense_vector(attn_sink, ngroups) &&
+        use_v41_packed_h64(params);
+    const bool packed_fp8_extra_h64 = !enable_batch_invariant && is_v41_fp8 && !is_extra_fp4 &&
+        extra_kv && extra_indices &&
+        kv.device() == q.device() && extra_kv->device() == q.device() && out.device() == q.device() &&
+        indices.device() == q.device() && extra_indices->device() == q.device() &&
+        extra_indices->dim() == 3 && extra_indices->dtype() == torch::kInt32 &&
+        extra_indices->size(0) == batch_size && extra_indices->size(1) == seqlen_q_ori &&
+        extra_indices->stride(-1) == 1 &&
+        dense_vector(topk_length, batch_size) && dense_vector(extra_topk_length, batch_size) &&
+        dense_vector(attn_sink, ngroups) &&
+        use_v41_packed_fp8_extra_h64(params);
+    if (page_alias && !packed_h64 && !packed_fp8_extra_h64) {
+        params.num_blocks = num_blocks;
+        params.page_block_size = page_block_size;
+        params.k_batch_stride = kv.stride(0);
+        params.v_batch_stride = vcache.stride(0);
+    }
+    const bool legacy_int8_hs64 = is_fp8 && !is_v41_fp8 && !v41_float_kv && !enable_batch_invariant &&
+        use_sm80_legacy_int8_hs64(params);
+    const int64_t v40_queries = int64_t(params.b) * params.q_orig;
+    // Complete-query LSE offsets are still computed in int.
+    const bool use_v40_hs64 = !enable_batch_invariant && is_fp8 && !is_v41_fp8 &&
+        cc_major == 8 && cc_minor == 9 && q_dtype == torch::kBFloat16 &&
+        (params.q_orig == 4 || params.q_orig == 5) &&
+        at::cuda::getCurrentDeviceProperties()->multiProcessorCount == 39 &&
+        params.b >= 2 * 39 && v40_queries <= std::numeric_limits<int>::max() / 64 &&
+        flashmla::dsa::sparse_decode_hs64_v40_supported(params);
+    at::Tensor hs64_metadata, hs64_num_splits_t;
+    if (legacy_int8_hs64 || use_v40_hs64 || (!packed_h64 && !packed_fp8_extra_h64 && is_v41_fp8 &&
         flashmla::dsa::sparse_decode_hs64_v41_supported(params, is_extra_fp4) &&
-        is_sm89_or_newer()) {
-        if (params.b <= 4 && params.q_orig <= params.num_sm_parts) {
-            params.num_sm_parts /= params.q_orig;
+        is_sm89_or_newer())) {
+        // The default packed-cache scheduler advances by 64 tokens. HS64
+        // consumes the separate cached schedule with a 128-token quantum.
+        //
+        // Previously this branch rebuilt that 128-token schedule on EVERY call,
+        // i.e. once per layer, even though all layers sharing one
+        // FlashMLASchedMeta pass identical arguments. The Python layer already
+        // caches per scheduler object and hands the same object back to us on
+        // every layer (flash_mla_interface.py: numpy-free `sched_meta` reuse +
+        // write-back at :245). We reuse that contract here: build the HS64
+        // schedule once and write it back into the caller's tensors, so the
+        // next layer finds it already present.
+        //
+        // FlashMLASchedMeta.config pins b / s_q / h_q / page_block_size / h_k /
+        // causal / is_fp8_kvcache / qkv_fp8 / topk / extra_* for every reuse
+        // (flash_mla_interface.py:194-206), num_sm_parts is a pure function of
+        // those pinned values. It is therefore stable across layers sharing one
+        // scheduler object, and a single cached pair is sufficient.
+        const bool hs64_uses_cached =
+            hs64_tile_scheduler_metadata.has_value() &&
+            hs64_num_splits.has_value() &&
+            hs64_tile_scheduler_metadata->defined() &&
+            hs64_num_splits->defined() &&
+            hs64_tile_scheduler_metadata->dim() == 2 &&
+            hs64_tile_scheduler_metadata->size(1) == TileSchedulerMetaDataSize &&
+            hs64_num_splits->numel() == params.b + 1;
+
+        if (hs64_uses_cached) {
+            // Reuse: adopt the cached tensors and the num_sm_parts they encode.
+            hs64_metadata = *hs64_tile_scheduler_metadata;
+            hs64_num_splits_t = *hs64_num_splits;
+            params.num_sm_parts = hs64_metadata.size(0);
+        } else {
+            // Keep cached FP8 metadata at 64 tokens; HS64 consumes a private 128-token schedule.
+            const auto metadata_options = q.options().dtype(torch::kInt32);
+            hs64_metadata = torch::empty(
+                {params.num_sm_parts, TileSchedulerMetaDataSize}, metadata_options);
+            hs64_num_splits_t = torch::empty({params.b + 1}, metadata_options);
+            Mla_metadata_params hs64_meta_params = {};
+            hs64_meta_params.seqlens_k_ptr = nullptr;
+            hs64_meta_params.tile_scheduler_metadata_ptr = hs64_metadata.data_ptr<int>();
+            hs64_meta_params.num_splits_ptr = hs64_num_splits_t.data_ptr<int>();
+            hs64_meta_params.batch_size = params.b;
+            hs64_meta_params.block_size_n = 128;
+            hs64_meta_params.fixed_overhead_num_blocks = 5;
+            hs64_meta_params.num_sm_parts = params.num_sm_parts;
+            hs64_meta_params.topk = params.topk;
+            hs64_meta_params.extra_topk = params.extra_topk >= 0 ? params.extra_topk : 0;
+            hs64_meta_params.topk_length = params.topk_len_ptr;
+            hs64_meta_params.extra_topk_length = params.extra_topk_len_ptr;
+            get_mla_metadata_func(hs64_meta_params, stream);
         }
-        // Keep cached FP8 metadata at 64 tokens; HS64 consumes a private 128-token schedule.
-        const auto metadata_options = q.options().dtype(torch::kInt32);
-        hs64_metadata = torch::empty(
-            {params.num_sm_parts, TileSchedulerMetaDataSize}, metadata_options);
-        hs64_num_splits = torch::empty({params.b + 1}, metadata_options);
-        Mla_metadata_params hs64_meta_params = {};
-        hs64_meta_params.seqlens_k_ptr = nullptr;
-        hs64_meta_params.tile_scheduler_metadata_ptr = hs64_metadata.data_ptr<int>();
-        hs64_meta_params.num_splits_ptr = hs64_num_splits.data_ptr<int>();
-        hs64_meta_params.batch_size = params.b;
-        hs64_meta_params.block_size_n = 128;
-        hs64_meta_params.fixed_overhead_num_blocks = 5;
-        hs64_meta_params.num_sm_parts = params.num_sm_parts;
-        hs64_meta_params.topk = params.topk;
-        hs64_meta_params.extra_topk = params.extra_topk >= 0 ? params.extra_topk : 0;
-        hs64_meta_params.topk_length = params.topk_len_ptr;
-        hs64_meta_params.extra_topk_length = params.extra_topk_len_ptr;
-        get_mla_metadata_func(hs64_meta_params, stream);
         params.tile_scheduler_metadata_ptr = hs64_metadata.data_ptr<int>();
-        params.num_splits_ptr = hs64_num_splits.data_ptr<int>();
+        params.num_splits_ptr = hs64_num_splits_t.data_ptr<int>();
+        // Publish the HS64 schedule back to the caller so every later layer on
+        // the same FlashMLASchedMeta reuses it (see the cache note above).
+        // Harmless on the reuse path: both already alias the cached tensors.
+        hs64_tile_scheduler_metadata = hs64_metadata;
+        hs64_num_splits = hs64_num_splits_t;
     }
 
     // splitkv
@@ -398,7 +691,7 @@ sparse_attn_decode_interface(
     //std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
     //    params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
     //    head_size, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
-    if (!enable_batch_invariant) {
+    if (!enable_batch_invariant && !packed_h64 && !packed_fp8_extra_h64 && !h8_direct_parts) {
         softmax_lse_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q}, opts.dtype(at::kFloat));
         out_accum = torch::empty({batch_size + params.num_sm_parts, num_heads, seqlen_q, head_size_v}, opts.dtype(at::kFloat));
         params.softmax_lseaccum_ptr = softmax_lse_accum.data_ptr();
@@ -408,9 +701,27 @@ sparse_attn_decode_interface(
     ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
     // TORCH_CHECK(head_size == 576);
 
-    if (is_fp8) {
+    if (h8_direct_parts) {
+        params.num_sm_parts = h8_direct_parts;
+        flashmla::dsa::v41::run_h8_fp8_fp4_direct(params, stream);
+    } else if (packed_h64 || packed_fp8_extra_h64) {
+        flashmla::dsa::hs64::run_v41_packed_page_decode(params, stream, cc_major == 8 && cc_minor == 0);
+    } else if (legacy_int8_hs64) {
+        flashmla::dsa::hs64::run_legacy_int8_decode(params, stream);
+    } else if (use_v40_hs64) {
+        flashmla::dsa::hs64::run_flash_sparse_decode_wg_kernel_hs64_v40_fp8(params, stream);
+    } else if (is_fp8) {
         if (head_size == 576) {
-            run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 576, 512, false>(params, stream);
+            const bool use_v32_wg = kv.size(3) == 656 && !extra_kv && !extra_indices &&
+                !extra_topk_length && kv.device() == q.device() &&
+                indices.device() == q.device() && out.device() == q.device() &&
+                dense_vector(topk_length, batch_size) && dense_vector(attn_sink, ngroups) &&
+                use_v32_packed_wg(params, cc_major == 8 && cc_minor == 9);
+            if (use_v32_wg) {
+                run_flash_sparse_decode_wg_kernel_v32_fp8(params, stream);
+            } else {
+                run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 576, 512, false>(params, stream);
+            }
         } else if (is_v41_fp8) {
             if (is_extra_fp4) {
                 run_sparse_decode_fwd_dispatch<cutlass::bfloat16_t, true, 512, 512, true, true>(params, stream);
@@ -435,7 +746,8 @@ sparse_attn_decode_interface(
     softmax_lse = softmax_lse.view({batch_size, num_heads_k, seqlen_q_ori, ngroups}).transpose(2, 3)
             .reshape({batch_size, num_heads_ori, seqlen_q_ori});
 
-    return std::make_tuple(out, softmax_lse, tile_scheduler_metadata, num_splits);
+    return std::make_tuple(out, softmax_lse, tile_scheduler_metadata, num_splits,
+                           hs64_tile_scheduler_metadata, hs64_num_splits);
 }
 
 #endif // FLASHMLA_C_ENABLE_DECODE_SPARSE

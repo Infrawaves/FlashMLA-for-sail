@@ -6,9 +6,12 @@
 #include <cute/tensor.hpp>
 
 #include <cutlass/numeric_types.h>
+#include <cutlass/numeric_conversion.h>
 #include <cutlass/arch/memory.h>
+#include <type_traits>
 
 #include "utils.h"
+#include "kerutils/common/api_compat.h"
 
 namespace flash {
 
@@ -62,9 +65,9 @@ __device__ __forceinline__ void fp8_to_bf16(Tensor0 src, Tensor1 dst, float scal
     Tensor src_32b = recast<uint32_t>(src);
     Tensor dst_64b = recast<uint2>(dst);
     Tensor dst_bf16x2 = recast<__nv_bfloat162>(dst);
-    __nv_bfloat162 scale_bf16x2 = __float2bfloat162_rn(scale);
-    __nv_bfloat162 dob = __float2bfloat162_rn(2.0);
-    __nv_bfloat162 eps = __float2bfloat162_rn(-0.015625);
+    __nv_bfloat162 scale_bf16x2 = FLASH_MLA_FLOAT2BF162_RN(scale);
+    __nv_bfloat162 dob = FLASH_MLA_FLOAT2BF162_RN(2.0);
+    __nv_bfloat162 eps = FLASH_MLA_FLOAT2BF162_RN(-0.015625);
     #pragma unroll
     for (int m = 0; m < size(src_32b); ++m) {
         uint32_t m0 = src_32b[m] & 0x00070007;
@@ -92,13 +95,13 @@ __device__ __forceinline__ void fp8_to_bf16(Tensor0 src, Tensor1 dst, float scal
 #else
     auto dstv = recast<bf16x8>(dst);
     auto srcv = recast<fp8x8>(src);
-    __nv_bfloat162 scale_bf162 = __float2bfloat162_rn(scale);
+    __nv_bfloat162 scale_bf162 = FLASH_MLA_FLOAT2BF162_RN(scale);
 
     #define DEQUANT_FP8x4(OUTPUT_BF16_LO, OUTPUT_BF16_HI, FP8x4) \
     { \
         float4 fp32x4 = (float4)(FP8x4); \
-        OUTPUT_BF16_LO = __float22bfloat162_rn({fp32x4.x, fp32x4.y})*scale_bf162; \
-        OUTPUT_BF16_HI = __float22bfloat162_rn({fp32x4.z, fp32x4.w})*scale_bf162; \
+        OUTPUT_BF16_LO = FLASH_MLA_FLOAT22BF162_RN({fp32x4.x, fp32x4.y})*scale_bf162; \
+        OUTPUT_BF16_HI = FLASH_MLA_FLOAT22BF162_RN({fp32x4.z, fp32x4.w})*scale_bf162; \
     }
 
     #pragma unroll
@@ -113,6 +116,58 @@ __device__ __forceinline__ void fp8_to_bf16(Tensor0 src, Tensor1 dst, float scal
 
 
 
+template<typename Tensor0, typename Tensor1>
+__device__ __forceinline__ void int8_to_bf16(Tensor0 src, Tensor1 dst, float scale) {
+    auto words = recast<uint32_t>(src);
+    auto output = recast<__nv_bfloat162>(dst);
+    const __nv_bfloat162 scale2 = FLASH_MLA_FLOAT2BF162_RN(scale);
+#if ACOMPUTE_VERSION == 10000
+    #pragma unroll
+    for (int i = 0; i < size(words); ++i) {
+        // BF16 encodes every integer in [128, 255] exactly. Keep each signed
+        // byte's low seven bits as the mantissa, then subtract 128 or 256.
+        // The subtraction is exact for all 256 signed INT8 values.
+        const uint32_t packed01 = __byte_perm(words[i], 0x43434343u, 0x5140);
+        const uint32_t packed23 = __byte_perm(words[i], 0x43434343u, 0x5342);
+        const uint32_t value01 = packed01 & 0xff7fff7fu;
+        const uint32_t value23 = packed23 & 0xff7fff7fu;
+        const uint32_t bias01 = (packed01 & 0x00800080u) | 0x43004300u;
+        const uint32_t bias23 = (packed23 & 0x00800080u) | 0x43004300u;
+        const __nv_bfloat162 pair01 = __hsub2(
+            *reinterpret_cast<const __nv_bfloat162*>(&value01),
+            *reinterpret_cast<const __nv_bfloat162*>(&bias01));
+        const __nv_bfloat162 pair23 = __hsub2(
+            *reinterpret_cast<const __nv_bfloat162*>(&value23),
+            *reinterpret_cast<const __nv_bfloat162*>(&bias23));
+        output[2 * i] = __hmul2(pair01, scale2);
+        output[2 * i + 1] = __hmul2(pair23, scale2);
+    }
+#else
+    using Converter = cutlass::NumericArrayConverter<cutlass::bfloat16_t, int8_t, 4>;
+    #pragma unroll
+    for (int i = 0; i < size(words); ++i) {
+        typename Converter::source_type input;
+        *reinterpret_cast<uint32_t*>(&input) = words[i];
+        const auto values = Converter::convert(input);
+        const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&values);
+        output[2 * i] = __hmul2(pairs[0], scale2);
+        output[2 * i + 1] = __hmul2(pairs[1], scale2);
+    }
+#endif
+}
+
+template<typename Tensor0, typename Tensor1>
+__device__ __forceinline__ void int8_to_bf16_fp32_scale(Tensor0 src, Tensor1 dst, float scale) {
+    auto values = recast<int8_t>(src);
+    auto output = recast<__nv_bfloat162>(dst);
+    #pragma unroll
+    for (int i = 0; i < size(output); ++i) {
+        const float lo = float(values[2 * i]) * scale;
+        const float hi = float(values[2 * i + 1]) * scale;
+        output[i] = FLASH_MLA_FLOAT22BF162_RN({lo, hi});
+    }
+}
+
 static constexpr int kFp4LutReplicas = 32;
 static constexpr int kFp4LutEntries = 256 * kFp4LutReplicas;
 
@@ -123,32 +178,81 @@ __device__ __forceinline__ uint16_t fp4_e2m1_to_bf16_bits(uint8_t code) {
     return value | uint16_t((code & 0x8) << 12);
 }
 
+template <bool FloatKV>
 __device__ __forceinline__ uint32_t fp4_pair_to_bf16x2_bits(uint8_t pair) {
-    return uint32_t(fp4_e2m1_to_bf16_bits(pair & 0xF))
-        | (uint32_t(fp4_e2m1_to_bf16_bits(pair >> 4)) << 16);
+    if constexpr (FloatKV) {
+        return uint32_t(fp4_e2m1_to_bf16_bits(pair & 0xF))
+            | (uint32_t(fp4_e2m1_to_bf16_bits(pair >> 4)) << 16);
+    } else {
+        using Converter = cutlass::NumericArrayConverter<cutlass::bfloat16_t, cutlass::int4b_t, 2>;
+        typename Converter::source_type input;
+        *reinterpret_cast<uint8_t*>(&input) = pair;
+        const auto values = Converter::convert(input);
+        return *reinterpret_cast<const uint32_t*>(&values);
+    }
 }
 
+template <bool UsePackedFp4Selectors = false>
 __device__ __forceinline__ uint4 fp4_word_to_bf16x2_bits(uint32_t word) {
     const uint32_t high_selectors = ((word >> 1) & 0x77777777u) | (word & 0x11111111u);
-    const uint32_t low_selectors0 = word & 0x7777u;
-    const uint32_t low_selectors1 = (word >> 16) & 0x7777u;
-    const uint32_t low0 = __byte_perm(0xc0800000u, 0xc0804000u, low_selectors0);
-    const uint32_t high0 = __byte_perm(0x40403f00u, 0xc0c0bf80u, high_selectors);
-    const uint32_t low1 = __byte_perm(0xc0800000u, 0xc0804000u, low_selectors1);
+    uint32_t low0, high0, low1;
+#if ACOMPUTE_VERSION == 10000
+    if constexpr (UsePackedFp4Selectors) {
+        const uint32_t low_selectors = word & 0x77777777u;
+        // Native PRMT reads the low four control nibbles directly. Both
+        // whole-word controls already clear every sign-replication bit.
+        asm("ppu.prmt.b32 %0, %1, %2, %3;"
+            : "=r"(low0) : "n"(0xc0800000u), "n"(0xc0804000u), "r"(low_selectors));
+        asm("ppu.prmt.b32 %0, %1, %2, %3;"
+            : "=r"(high0) : "n"(0x40403f00u), "n"(0xc0c0bf80u), "r"(high_selectors));
+        low1 = __byte_perm(0xc0800000u, 0xc0804000u, low_selectors >> 16);
+    } else
+#endif
+    {
+        const uint32_t low_selectors0 = word & 0x7777u;
+        const uint32_t low_selectors1 = (word >> 16) & 0x7777u;
+        low0 = __byte_perm(0xc0800000u, 0xc0804000u, low_selectors0);
+        high0 = __byte_perm(0x40403f00u, 0xc0c0bf80u, high_selectors);
+        low1 = __byte_perm(0xc0800000u, 0xc0804000u, low_selectors1);
+    }
     const uint32_t high1 = __byte_perm(0x40403f00u, 0xc0c0bf80u, high_selectors >> 16);
     return uint4{__byte_perm(low0, high0, 0x5140), __byte_perm(low0, high0, 0x7362),
                  __byte_perm(low1, high1, 0x5140), __byte_perm(low1, high1, 0x7362)};
 }
 
-template <bool RegisterDecode = false, typename Tensor0>
+__device__ __forceinline__ float fp4_scale_to_float(uint8_t code) {
+#if ACOMPUTE_VERSION == 10000
+    const uint32_t magnitude = code & 0x7fu;
+    if (magnitude != 0x7fu) {
+        const float biased = __uint_as_float(0x3c000000u + (magnitude << 20));
+        const float value = fminf(fmaf(biased, 2.0f, -0.015625f), biased);
+        return __uint_as_float(__float_as_uint(value) | ((uint32_t(code) & 0x80u) << 24));
+    }
+#endif
+    __nv_fp8_e4m3 scale;
+    scale.__x = code;
+    return float(scale);
+}
+
+template <bool RegisterDecode, bool FloatKV, bool UsePackedFp4Selectors = false, typename Tensor0>
 __device__ __forceinline__ void fp4x16_to_bf16(
         uint64_t packed, Tensor0 dst, float scale, const uint32_t* lut) {
     auto dst_bf16x2 = recast<__nv_bfloat162>(dst);
-    __nv_bfloat162 scale_bf16x2 = __float2bfloat162_rn(scale);
+    __nv_bfloat162 scale_bf16x2 = FLASH_MLA_FLOAT2BF162_RN(scale);
     if constexpr (RegisterDecode) {
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            const uint4 values = fp4_word_to_bf16x2_bits(uint32_t(packed >> (half * 32)));
+            uint4 values;
+            const uint32_t word = uint32_t(packed >> (half * 32));
+            if constexpr (FloatKV) {
+                values = fp4_word_to_bf16x2_bits<UsePackedFp4Selectors>(word);
+            } else {
+                using Converter = cutlass::NumericArrayConverter<cutlass::bfloat16_t, cutlass::int4b_t, 8>;
+                typename Converter::source_type input;
+                *reinterpret_cast<uint32_t*>(&input) = word;
+                const auto converted = Converter::convert(input);
+                __builtin_memcpy(&values, &converted, sizeof(values));
+            }
             dst_bf16x2[half * 4 + 0] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.x), scale_bf16x2);
             dst_bf16x2[half * 4 + 1] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.y), scale_bf16x2);
             dst_bf16x2[half * 4 + 2] = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&values.z), scale_bf16x2);
@@ -581,7 +685,8 @@ struct KVCacheG2SFP8 {
         cute::cp_async_fence();
     }
 
-    template <bool RegisterV41Scale = true, typename Tensor0, typename Tensor1, typename Tensor2>
+    template <bool RegisterV41Scale, bool FloatKV, bool NativeWideDequant = false,
+              typename Tensor0, typename Tensor1, typename Tensor2>
     __forceinline__ __device__ void
     cvt_fp8_store(Tensor0& Tsr_org, Tensor1& Tsr_bf16, Tensor2& scale) {
         auto addr_fp8 = make_smem_ptr(reinterpret_cast<ElementKVCache*>(Tsr_org.data().get()));
@@ -616,7 +721,11 @@ struct KVCacheG2SFP8 {
                         const int scale_byte = (w % 2) * 4 + ((tidx % kSmemThreadsPerRowNope) / 2);
                         fp8_e8m0 scale_value;
                         scale_value.__x = static_cast<uint8_t>(scale_word >> (scale_byte * 8));
-                        fp8_to_bf16(tKrK_fp8_w(_, _, w), tKrK_bf16_w(_, _, w), float(scale_value));
+                        if constexpr (FloatKV) {
+                            fp8_to_bf16(tKrK_fp8_w(_, _, w), tKrK_bf16_w(_, _, w), float(scale_value));
+                        } else {
+                            int8_to_bf16(tKrK_fp8_w(_, _, w), tKrK_bf16_w(_, _, w), float(scale_value));
+                        }
                         cute::copy(r2s_wide, tKrK_bf16_w(_, _, w), tKsK_bf16_w(_, _, w));
                     });
                 } else {
@@ -624,31 +733,98 @@ struct KVCacheG2SFP8 {
                     #pragma unroll
                     for (int w = kWideTiles - 1; w >= 0; --w) {
                         int scale_idx = w * 4 + ((tidx % kSmemThreadsPerRowNope) / 2);
-                        fp8_to_bf16(tKrK_fp8_w(_, _, w), tKrK_bf16_w(_, _, w), float(fp8_scale[scale_idx]));
+                        if constexpr (FloatKV) {
+                            fp8_to_bf16(tKrK_fp8_w(_, _, w), tKrK_bf16_w(_, _, w), float(fp8_scale[scale_idx]));
+                        } else {
+                            int8_to_bf16(tKrK_fp8_w(_, _, w), tKrK_bf16_w(_, _, w), float(fp8_scale[scale_idx]));
+                        }
                         cute::copy(r2s_wide, tKrK_bf16_w(_, _, w), tKsK_bf16_w(_, _, w));
                     }
                 }
+            } else if constexpr (NativeWideDequant) {
+                static_assert(!IsV41FP8 && FloatKV);
+                static_assert((kBlockN == 32 && kNThreads == 256)
+                           || (kBlockN == 64 && kNThreads == 512));
+                static_assert(kHeadDimNope == 448 && kSmemThreadsPerRowNope == 8);
+                auto sources = s2r_wide.get_thread_slice(tidx).partition_D(sK_fp8);
+                auto destinations = r2s_wide.get_thread_slice(tidx).partition_D(sK_bf16);
+                auto raw = make_fragment_like(sources);
+                auto expanded = make_fragment_like(destinations);
+                static_assert(size<2>(raw) == 4 && size<2>(expanded) == 4);
+                const int lane_in_row = tidx % kSmemThreadsPerRowNope;
+                cute::for_each(make_seq<4>{}, [&](auto step) {
+                    constexpr int w = 3 - decltype(step)::value;
+                    // Tile 3 contains 64 FP8 columns and a separate BF16 RoPE tail.
+                    if (w != 3 || lane_in_row < 4)
+                        cute::copy(s2r_wide, sources(_, _, w), raw(_, _, w));
+                });
+                // FP8 and BF16 share each token's row bands. Complete all warp
+                // reads before expanding in place across the eight lane owners.
+                __syncwarp();
+                const uint64_t scales = static_cast<uint64_t>(scale(0));
+                cute::for_each(make_seq<4>{}, [&](auto step) {
+                    constexpr int w = 3 - decltype(step)::value;
+                    if (w != 3 || lane_in_row < 4) {
+                        fp8_e8m0 value;
+                        const int scale_idx = 2 * w + lane_in_row / 4;
+                        value.__x = static_cast<uint8_t>(scales >> (8 * scale_idx));
+                        fp8_to_bf16(raw(_, _, w), expanded(_, _, w), float(value));
+                        cute::copy(r2s_wide, expanded(_, _, w), destinations(_, _, w));
+                    }
+                });
             } else {
                 fp8_e8m0* fp8_scale = (fp8_e8m0*)(scale.data());
                 #pragma unroll
                 for (int k = kNumQuantTiles - 1; k >= 0; --k) {
                     cute::copy(s2r_tile_copy_K_nope, tKsK_fp8(_, _, k), tKrK_fp8(_, _, k));
-                    fp8_to_bf16(tKrK_fp8(_, _, k), tKrK_bf16(_, _, k), float(fp8_scale[k]));
+                    if constexpr (FloatKV) {
+                        fp8_to_bf16(tKrK_fp8(_, _, k), tKrK_bf16(_, _, k), float(fp8_scale[k]));
+                    } else {
+                        int8_to_bf16(tKrK_fp8(_, _, k), tKrK_bf16(_, _, k), float(fp8_scale[k]));
+                    }
                     cute::copy(r2s_tile_copy_K_nope, tKrK_bf16(_, _, k), tKsK_bf16(_, _, k));
                 }
+            }
+        } else if constexpr (NativeWideDequant) {
+            static_assert(kHeadDim == 576 && FloatKV && kGroupNope == 128 && NUM_SCALES == 4);
+            static_assert((kBlockN == 32 && kNThreads == 256)
+                       || (kBlockN == 64 && kNThreads == 512));
+            static_assert(kSmemThreadsPerRowNope == 8);
+            // Reuse the V4.1 NOPE copy layout with V3.2's FP32 scale per 128 channels.
+            using Ref = KVCacheG2SFP8<kBlockN, kNThreads, 512, true>;
+            static_assert(std::is_same_v<SmemLayoutKNopeFP8, typename Ref::SmemLayoutKNopeFP8>);
+            static_assert(std::is_same_v<SmemLayoutKNopeBF16, typename Ref::SmemLayoutKNopeBF16>);
+            Tensor s2r = s2r_wide.get_thread_slice(tidx).partition_D(sK_fp8);
+            Tensor r2s = r2s_wide.get_thread_slice(tidx).partition_D(sK_bf16);
+            Tensor raw = make_fragment_like(s2r);
+            Tensor expanded = make_fragment_like(r2s);
+            constexpr int kTiles = size<2>(raw);
+            static_assert(kTiles == 4 && size<2>(expanded) == kTiles);
+            #pragma unroll
+            for (int tile = kTiles - 1; tile >= 0; --tile) {
+                cute::copy(s2r_wide, s2r(_, _, tile), raw(_, _, tile));
+            }
+            #pragma unroll
+            for (int tile = kTiles - 1; tile >= 0; --tile) {
+                fp8_to_bf16(raw(_, _, tile), expanded(_, _, tile), scale[tile]);
+                cute::copy(r2s_wide, expanded(_, _, tile), r2s(_, _, tile));
             }
         } else {
             #pragma unroll
             for (int k = size<2>(tKrK_fp8) - 1; k >= 0; --k) {
                 cute::copy(s2r_tile_copy_K_nope, tKsK_fp8(_, _, k), tKrK_fp8(_, _, k));
-                fp8_to_bf16(tKrK_fp8(_, _, k), tKrK_bf16(_, _, k), scale[k/2]);
+                if constexpr (FloatKV) {
+                    fp8_to_bf16(tKrK_fp8(_, _, k), tKrK_bf16(_, _, k), scale[k/2]);
+                } else {
+                    int8_to_bf16_fp32_scale(tKrK_fp8(_, _, k), tKrK_bf16(_, _, k), scale[k/2]);
+                }
                 cute::copy(r2s_tile_copy_K_nope, tKrK_bf16(_, _, k), tKsK_bf16(_, _, k));
             }
         }
     }
 };
 
-template<int kBlockN, int kNThreads, bool RegisterDecode = false>
+template<int kBlockN, int kNThreads, bool RegisterDecode = false, bool FusedDecode = false>
 struct KVCacheG2SFP4 {
     using Base = KVCacheG2SFP8<kBlockN, kNThreads, 512, true>;
     using index_t = int64_t;
@@ -694,9 +870,10 @@ struct KVCacheG2SFP4 {
     }
 
     // Dequantize staged values in place after all threads finish reading them.
-    template <typename Tensor0>
+    template <bool UsePackedFp4Selectors, bool FloatKV, typename Tensor0>
     __forceinline__ __device__ void
     cvt_fp4_store(Tensor0& sK) {
+        static_assert(!UsePackedFp4Selectors || (FusedDecode && RegisterDecode));
         auto sK_bf16 = make_tensor(sK.data(), SmemLayoutKBF16{});
         auto tKsK_bf16 = r2s_wide.get_thread_slice(tidx).partition_D(sK_bf16);
         auto tKrK_bf16 = make_fragment_like(tKsK_bf16);
@@ -705,19 +882,41 @@ struct KVCacheG2SFP4 {
             + kBlockN * kDataBytesPerToken;
         const int lane_in_row = tidx % kThreadsPerRow;
         const int token = tidx / kThreadsPerRow;
-        uint64_t packed[kWideTiles];
-        uint8_t scale_raw[kWideTiles];
-        #pragma unroll
-        for (int w = 0; w < kWideTiles; ++w) {
-            packed[w] = sdata[tidx * kWideTiles + w];
-            scale_raw[w] = sscale[token * kScalesPerToken + w * kThreadsPerRow + lane_in_row];
-        }
-        __syncthreads();  // staging read done before in-place bf16 write clobbers it
-        #pragma unroll
-        for (int w = 0; w < kWideTiles; ++w) {
-            __nv_fp8_e4m3 scale_e4m3 = *reinterpret_cast<const __nv_fp8_e4m3*>(&scale_raw[w]);
-            fp4x16_to_bf16<RegisterDecode>(packed[w], tKrK_bf16(_, _, w), float(scale_e4m3), lut);
-            cute::copy(r2s_wide, tKrK_bf16(_, _, w), tKsK_bf16(_, _, w));
+        if constexpr (FusedDecode) {
+            static_assert(RegisterDecode);
+            const uint64_t packed0 = sdata[tidx * kWideTiles];
+            const uint64_t packed1 = sdata[tidx * kWideTiles + 1];
+            const uint64_t packed2 = sdata[tidx * kWideTiles + 2];
+            const uint64_t packed3 = sdata[tidx * kWideTiles + 3];
+            const uint8_t scale0 = sscale[token * kScalesPerToken + lane_in_row];
+            const uint8_t scale1 = sscale[token * kScalesPerToken + kThreadsPerRow + lane_in_row];
+            const uint8_t scale2 = sscale[token * kScalesPerToken + 2 * kThreadsPerRow + lane_in_row];
+            const uint8_t scale3 = sscale[token * kScalesPerToken + 3 * kThreadsPerRow + lane_in_row];
+            __syncthreads();
+            const auto store_tile = [&](uint64_t packed, uint8_t scale, auto tile) {
+                fp4x16_to_bf16<RegisterDecode, FloatKV, UsePackedFp4Selectors>(
+                    packed, tKrK_bf16(_, _, tile), fp4_scale_to_float(scale), lut);
+                cute::copy(r2s_wide, tKrK_bf16(_, _, tile), tKsK_bf16(_, _, tile));
+            };
+            store_tile(packed0, scale0, Int<0>{});
+            store_tile(packed1, scale1, Int<1>{});
+            store_tile(packed2, scale2, Int<2>{});
+            store_tile(packed3, scale3, Int<3>{});
+        } else {
+            uint64_t packed[kWideTiles];
+            uint8_t scale_raw[kWideTiles];
+            #pragma unroll
+            for (int w = 0; w < kWideTiles; ++w) {
+                packed[w] = sdata[tidx * kWideTiles + w];
+                scale_raw[w] = sscale[token * kScalesPerToken + w * kThreadsPerRow + lane_in_row];
+            }
+            __syncthreads();  // staging read done before in-place bf16 write clobbers it
+            #pragma unroll
+            for (int w = 0; w < kWideTiles; ++w) {
+                fp4x16_to_bf16<RegisterDecode, FloatKV>(
+                    packed[w], tKrK_bf16(_, _, w), fp4_scale_to_float(scale_raw[w]), lut);
+                cute::copy(r2s_wide, tKrK_bf16(_, _, w), tKsK_bf16(_, _, w));
+            }
         }
     }
 };

@@ -11,6 +11,7 @@
 #include <cute/util/debug.hpp>
 #include <cutlass/cutlass.h>
 #include <cutlass/numeric_types.h>
+#include <type_traits>
 
 #include <c10/cuda/CUDAException.h>
 
@@ -30,7 +31,25 @@
 namespace flash {
 using namespace cute;
 
-template<typename Kernel_traits, bool IsV41FP8, bool IsExtraFP4, typename Params>
+template<typename P, typename = void>
+struct is_fused_splitkv : std::false_type {};
+template<typename P>
+struct is_fused_splitkv<P, std::void_t<decltype(P::kFusedSplitKV)>>
+    : std::bool_constant<P::kFusedSplitKV> {};
+template<typename P, typename = void>
+struct is_fused_splitkv_norm : std::false_type {};
+template<typename P>
+struct is_fused_splitkv_norm<P, std::void_t<decltype(P::kEnableNorm)>>
+    : std::bool_constant<is_fused_splitkv<P>::value && P::kEnableNorm> {};
+
+template<typename KT, typename = void>
+inline constexpr bool kNativeWideDequant = false;
+template<typename KT>
+inline constexpr bool kNativeWideDequant<KT, std::void_t<decltype(KT::kNativeWideDequant)>> =
+    KT::kNativeWideDequant;
+
+template<typename Kernel_traits, bool IsV41FP8, bool IsExtraFP4, bool CheckKvCapacity = false,
+         bool AbsoluteSplitIndex = false, bool FloatKV = kDefaultV41FloatKv, typename Params>
 __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     const Params &params, const int batch_id, const int bidh, const int m_block,
     const int n_split_idx, const int n_block_min, const int n_block_max, const bool NoSplit,
@@ -63,14 +82,16 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
 
     if (row_base >= params.seqlen_q) return;
 
-    constexpr bool RegisterFP4 = IsExtraFP4 && kBlockM <= 32;
-    using KVCacheGmemFP4 = KVCacheG2SFP4<kBlockN, Kernel_traits::kNThreads, RegisterFP4>;
+    constexpr bool kFusedSplitKV = is_fused_splitkv<Params>::value;
+    constexpr bool kFusedSplitKVNorm = is_fused_splitkv_norm<Params>::value;
+    constexpr bool RegisterFP4 = IsExtraFP4 && (kBlockM <= 32 || kFusedSplitKV);
+    using KVCacheGmemFP4 = KVCacheG2SFP4<kBlockN, Kernel_traits::kNThreads, RegisterFP4, kFusedSplitKV>;
     uint32_t* fp4_lut = nullptr;
     if constexpr (IsExtraFP4 && !RegisterFP4) {
         fp4_lut = reinterpret_cast<uint32_t*>(
             smem_ + Kernel_traits::kSmemSizeAccum + kBlockN * 2 * sizeof(int));
         for (int i = tidx; i < KVCacheGmemFP4::kLutEntries; i += Kernel_traits::kNThreads) {
-            fp4_lut[i] = fp4_pair_to_bf16x2_bits(uint8_t(i / KVCacheGmemFP4::kLutReplicas));
+            fp4_lut[i] = fp4_pair_to_bf16x2_bits<FloatKV>(uint8_t(i / KVCacheGmemFP4::kLutReplicas));
         }
         __syncthreads();
     }
@@ -96,7 +117,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
 #if ACOMPUTE_VERSION ==10000
     const int lane_idx = tidx % 32;
     // const int col_in_indices = ((load_col_idx)% 8)*8 + (load_col_idx)/8;
-    const int col_in_indices = (lane_idx/8) * 16 + warp_idx; // + v * RowsPerGmem/4
+    const int col_in_indices = (lane_idx / 8) * (kBlockN / 4) + warp_idx;
     // const int col_in_indices1 = (load_col_idx % 4) * 16 + (load_col_idx / 16) * 4 + (load_col_idx % 16) / 4;
     // const int col_in_indices = load_col_idx;
 #else
@@ -123,6 +144,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     int page_block_size = params.page_block_size;
     ElementKVCache* k_ptr = gK_base;
     int real_block = n_block_min;
+    int idx_storage = kFusedSplitKV ? params.topk : 0;
 
     if constexpr (kHeadDim == 512) {
         if (n_block_min >= ori_block_max) {
@@ -133,13 +155,19 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
             row_stride = extra_row_stride;
             k_ptr = gExK_base;
             real_block = n_block_min - ori_block_max;
+            if constexpr (kFusedSplitKV) { idx_storage = params.extra_topk; }
         }
     }
 
     auto load_token = [&](const int block_idx) {
         // #pragma unroll
         // for (int v = 0; v < KVCacheGmem::kColPerGmemNope; v++)
-        nxt_token_idx = __ldg(gIndices_ptr + block_idx * kBlockN);
+        if constexpr (kFusedSplitKV) {
+            nxt_token_idx = block_idx * kBlockN + col_in_indices < idx_storage
+                ? __ldg(gIndices_ptr + block_idx * kBlockN) : -1;
+        } else {
+            nxt_token_idx = __ldg(gIndices_ptr + block_idx * kBlockN);
+        }
     };
 
     auto update_block = [&](const int block_idx) {
@@ -154,6 +182,16 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         }
         valid = (nxt_token_idx >= 0)
             & ((col_in_indices + block_idx * kBlockN) < topk_len);
+        if constexpr (kFusedSplitKV || CheckKvCapacity) {
+            const int64_t capacity = k_ptr == gExK_base
+                ? int64_t(params.extra_num_blocks) * params.extra_page_block_size
+                : int64_t(params.num_blocks) * params.page_block_size;
+            valid = valid && int64_t(nxt_token_idx) < capacity;
+            if (!valid) {
+                block_index = 0;
+                rel_idx_in_block = 0;
+            }
+        }
     };
 
     auto load_scale = [&](FragScale& scale) {
@@ -277,8 +315,12 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     // Allocate predicate tensors for k
     Tensor tQpQ = make_tensor<bool>(make_shape(size<2>(tQsQ)));
 
-    flash::copy<false, true>(gmem_tiled_copy_Q, tQgQ, tQsQ, tQcQ, tQpQ,
-                params.ngroups - h_k_idx * kBlockM);
+    if constexpr (kFusedSplitKV) {
+        Params::template load_q<Kernel_traits, IsExtraFP4>(params, batch_id, h_k_idx, smem_, tidx);
+    } else {
+        flash::copy<false, true>(gmem_tiled_copy_Q, tQgQ, tQsQ, tQcQ, tQpQ,
+                    params.ngroups - h_k_idx * kBlockM);
+    }
 
     if constexpr (Kernel_traits::Is_Q_in_regs) { cute::cp_async_fence(); }
 
@@ -351,6 +393,7 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
                 real_block = n_block_min + 1 - ori_block_max;
                 topk_len = ext_klen;
                 page_block_size = extra_block_size;
+                if constexpr (kFusedSplitKV) { idx_storage = params.extra_topk; }
 
             }
         }
@@ -372,6 +415,10 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     flash::SoftmaxBetweenWarps<USE_MMA_M8, kBlockM, AtomLayoutQ, AtomLayoutP, kNWarps0/AtomLayoutQ, ForceUseTsm> softmax;
 
     Tensor acc_s = partition_fragment_C(tiled_mma_s, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_M, MMA_N)
+    Tensor tSrRowScale = make_tensor<float>(Int<kFusedSplitKVNorm ? decltype(size(acc_s))::value : 1>{});
+    if constexpr (kFusedSplitKVNorm) {
+        Params::template load_row_scale<Kernel_traits, IsExtraFP4>(tSrRowScale, thr_mma_s, smem_);
+    }
     // update_block(n_block_min + 1);
 
     struct IsOrigBlock {};
@@ -404,11 +451,13 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
                 page_block_size = extra_block_size;
                 topk_len = ext_klen;
                 real_block = block_idx + 2 - ori_block_max;
+                if constexpr (kFusedSplitKV) { idx_storage = params.extra_topk; }
             } else {
                 if (kHeadDim == 512) {
                     if ((block_idx + 2) >= ori_block_max) {
                         gIndices_ptr = gExIndices;
                         real_block = block_idx + 2 - ori_block_max;
+                        if constexpr (kFusedSplitKV) { idx_storage = params.extra_topk; }
                     }
                 }
             }
@@ -437,12 +486,15 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
         auto sK_cvt = make_tensor(sK.data() + buf_idx * size(sK), layout(sK));
         if constexpr (IsExtraFP4) {
             if (block_idx < ori_block_max) {
-                kvload_gmem.template cvt_fp8_store<!IsExtraFP4 || RegisterFP4>(sK_cvt, sK_cvt, tKrScale);
+                kvload_gmem.template cvt_fp8_store<!IsExtraFP4 || RegisterFP4, FloatKV>(
+                    sK_cvt, sK_cvt, tKrScale);
             } else {
-                fp4load_gmem.cvt_fp4_store(sK_cvt);
+                fp4load_gmem.template cvt_fp4_store<FloatKV && kFusedSplitKV && kBlockM == 64, FloatKV>(sK_cvt);
             }
         } else {
-            kvload_gmem.template cvt_fp8_store<!IsExtraFP4 || RegisterFP4>(sK_cvt, sK_cvt, tKrScale);
+            kvload_gmem.template cvt_fp8_store<
+                !IsExtraFP4 || RegisterFP4, FloatKV, kNativeWideDequant<Kernel_traits>>(
+                sK_cvt, sK_cvt, tKrScale);
         }
         __syncthreads();
 
@@ -467,7 +519,13 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
 
             constexpr int MMA_N_S = kBlockN / decltype(typename Kernel_traits::TiledMmaS{}.template tile_size_mnk<1>())::value;
             const int warpN_idx = (warp_idx / AtomLayoutQ) * MMA_N_S;
-            flash::apply_indices_mask(acc_s, smem_valid_indices, warpN_idx, buf_idx);
+            if constexpr (kFusedSplitKVNorm) {
+                #pragma unroll
+                for (int i = 0; i < size(acc_s); ++i) {
+                    acc_s(i) *= tSrRowScale(i);
+                }
+            }
+            flash::apply_indices_mask<kBlockN / 4>(acc_s, smem_valid_indices, warpN_idx, buf_idx);
 
             if constexpr (IS_FIRST_BLOCK) {
                 softmax.template softmax_rescale_per_warp</*Is_first=*/true,  /*Check_inf=*/true>(acc_s, smem_row_via_warp, smem_row_scale, params.scale_softmax_log2);
@@ -541,7 +599,9 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
 
     if (warp_idx < kNWarps0) {
         if (NoSplit) {
-            softmax.template normalize_softmax_lse_per_warp<false, /*UseTbSync=*/false>(smem_row_via_warp, smem_row_scale, params.scale_softmax, params.attn_sink_ptr, params.scale_softmax_log2, h_k_idx);
+            softmax.template normalize_softmax_lse_per_warp<false, /*UseTbSync=*/false>(
+                smem_row_via_warp, smem_row_scale, params.scale_softmax, params.attn_sink_ptr,
+                params.scale_softmax_log2, h_k_idx, kBlockM == 16 ? params.ngroups : INT_MAX);
         } else {
             softmax.template normalize_softmax_lse_per_warp<true, /*UseTbSync=*/false>(smem_row_via_warp, smem_row_scale, params.scale_softmax);
         }
@@ -550,10 +610,17 @@ __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     softmax.template softmax_rescale_o(acc_o, smem_row_scale);
 
     // Epilogue
+    // Packed V3.2 uses the cross-cut Q layout on the legacy path too. The
+    // N-warps and lanes in each quad share an LSE row, so elect one writer.
+    constexpr bool kUniqueLseWriter = kFusedSplitKV || kHeadDim == 576;
     if (NoSplit) {
-        flash::store<Kernel_traits, false, true, true>(params, batch_id, bidh, m_block, n_split_idx, smem_, acc_o, softmax);
+        if constexpr (kFusedSplitKV) {
+            Params::template store_output<Kernel_traits>(params, batch_id, h_k_idx, smem_, acc_o, softmax);
+        } else {
+            flash::store<Kernel_traits, false, true, true, kUniqueLseWriter>(params, batch_id, bidh, m_block, n_split_idx, smem_, acc_o, softmax);
+        }
     } else {
-        flash::store<Kernel_traits, true, true, true>(params, batch_id, bidh, m_block, n_split_idx, smem_, acc_o, softmax);
+        flash::store<Kernel_traits, true, true, true, kUniqueLseWriter, AbsoluteSplitIndex>(params, batch_id, bidh, m_block, n_split_idx, smem_, acc_o, softmax);
     }
 }
 
@@ -974,7 +1041,8 @@ __forceinline__ __device__ void compute_attn_bf16_sparse_splitkv(
 }
 
 template<typename Kernel_traits, bool IsFP8 = false, bool IsV41FP8 = false,
-         bool IsExtraFP4 = false, int MetadataBlockN = Kernel_traits::kBlockN>
+         bool IsExtraFP4 = false, int MetadataBlockN = Kernel_traits::kBlockN,
+         bool FloatKV = kDefaultV41FloatKv>
 __global__ void __launch_bounds__(Kernel_traits::kNThreads, 1, 1)
 flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) {
     constexpr int kBlockN = Kernel_traits::kBlockN;
@@ -1027,7 +1095,7 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
             int ori_block_max = cute::ceil_div(seqlen_kpad, kBlockN);
 
             if constexpr (IsFP8) {
-                compute_attn_fp8_sparse_splitkv<Kernel_traits, IsV41FP8, IsExtraFP4>(
+                compute_attn_fp8_sparse_splitkv<Kernel_traits, IsV41FP8, IsExtraFP4, false, false, FloatKV>(
                     params, batch_id, bidh, m_block, n_split_idx,
                     n_block_min, n_block_max, NoSplit, seqlen_k,
                     ori_block_max, extra_seqlen_k);
@@ -1048,7 +1116,7 @@ flash_sparse_decode_fwd_kernel(__grid_constant__ const Flash_fwd_params params) 
             bool NoSplit = n_block_min == 0 && n_block_max == ori_block_max;
 
             if constexpr (IsFP8) {
-                compute_attn_fp8_sparse_splitkv<Kernel_traits, IsV41FP8, IsExtraFP4>(
+                compute_attn_fp8_sparse_splitkv<Kernel_traits, IsV41FP8, IsExtraFP4, false, false, FloatKV>(
                     params, batch_id, bidh, m_block, n_split_idx,
                     n_block_min, n_block_max, NoSplit, seqlen_k,
                     ori_block_max, 0);
@@ -1078,6 +1146,12 @@ void run_flash_sparse_decode_fwd(Flash_fwd_params &params, cudaStream_t stream) 
     const int num_m_block = (params.seqlen_q / params.ngroups) * cute::ceil_div(params.ngroups, Kernel_traits::kBlockM);
 
         auto kernel = &flash::flash_sparse_decode_fwd_kernel<Kernel_traits, IsFP8, IsV41FP8, IsExtraFP4, MetadataBlockN>;
+        if constexpr (IsFP8) {
+            if (params.v41_float_kv != kDefaultV41FloatKv) {
+                kernel = &flash::flash_sparse_decode_fwd_kernel<
+                    Kernel_traits, IsFP8, IsV41FP8, IsExtraFP4, MetadataBlockN, !kDefaultV41FloatKv>;
+            }
+        }
         flash::printf_show_log<Kernel_traits>(reinterpret_cast<const void*>(kernel), params, smem_size, false, true, IsFP8);
         //CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
         if (smem_size >= 48 * 1024) {
