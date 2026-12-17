@@ -150,6 +150,7 @@ __device__ __forceinline__ void produce(
                                     7, 8, 16, 9, 10, 11, 17, 12, 13};
     static_assert(PrefetchDist >= 0 && PrefetchDist < KSlots);
     const int lane = gt & 31, wn = COOP_UNIF(gt >> 5), mi = lane >> 2;
+    unsigned *__restrict__ wbase = trace_detail::warp_base(tr);
     KvGatherer<GatherLanes> gatherer(gt);
     if (!staged) {
         gatherer.gather(s, kv, kvrows, 0);
@@ -179,10 +180,10 @@ __device__ __forceinline__ void produce(
                 *reinterpret_cast<const uint128_t *>(&fullq(r, c + Prefix * 32));
         }
     }
-    trace_detail::mark<2>(tr, 0);
+    trace_detail::mark_row<2, 1, trace::PassMacro>(wbase);
     cp_async_wait<0>();
     __ppu_barrier_sync(InitialKvReady, Threads, 15u);
-    trace_detail::mark<3>(tr, 0);
+    trace_detail::mark_row<3, 1, trace::PassMacro>(wbase);
 
     float running_max[RowGroups], normalizer[RowGroups];
     CUTE_UNROLL
@@ -193,12 +194,19 @@ __device__ __forceinline__ void produce(
     const int first_col = StdPairedVLoad::column(wn * 16 + (lane & 3) * 2);
     const int p_base = LP128<BM>{}(mi, first_col);
     int kv_slot = (s.origin + 1) % Stages;
+    constexpr bool ProdTileTrace =
+        FLASHMLA_TRACE > 0 && ((FLASHMLA_TRACE_MASK & (trace::PassSync | trace::PassProd)) != 0);
+    unsigned *__restrict__ row_ptr = ProdTileTrace && wbase ? (wbase + trace::Events) : nullptr;
     for (int t = 0; t < tiles; ++t) {
         const int slot = t & 1;
-        trace_detail::mark<0>(tr, t + 1);
-        if (t >= 2)
+        unsigned e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0;
+        if (t >= 2) {
+            trace_detail::capture<1, trace::PassSync | trace::PassProd>(e0);
             __ppu_barrier_sync(PrefetchedKvReady + slot, Threads, 15u);
-        trace_detail::mark<1>(tr, t + 1);
+        }
+        trace_detail::capture<1, trace::PassSync | trace::PassProd>(e1);
+        if (t < 2)
+            e0 = e1;
         float *tile_pmax = s.pmax + slot * 8 * PmaxStride;
         auto sp = make_tensor(make_smem_ptr(s.p + slot * BM * BN), LP128<BM>{});
         auto scores = tq.partition_fragment_C(sp);
@@ -263,7 +271,7 @@ __device__ __forceinline__ void produce(
             }
         }
         if (++kv_slot == Stages) kv_slot = 0;
-        trace_detail::mark<2>(tr, t + 1);
+        trace_detail::capture<1, trace::PassProd>(e2);
         const unsigned valid = COOP_UNIF(s.idx[MaxTopk + t * (BN / 32) + (wn >> 1)]);
         if (valid != 0xffffffffu) {
             CUTE_UNROLL
@@ -276,7 +284,7 @@ __device__ __forceinline__ void produce(
                 }
             }
         }
-        trace_detail::mark<6, 2>(tr, t + 1);
+        trace_detail::capture<2, trace::PassProd>(e6);
         float lmax[RowGroups];
         CUTE_UNROLL
         for (int j = 0; j < RowGroups; ++j) {
@@ -295,9 +303,9 @@ __device__ __forceinline__ void produce(
             for (int j = 0; j < RowGroups; ++j)
                 tile_pmax[wn * PmaxStride + j * 8 + mi] = lmax[j];
         }
-        trace_detail::mark<3, 2>(tr, t + 1);
+        trace_detail::capture<2, trace::PassProd>(e3);
         ws::producer_sync<G>();
-        trace_detail::mark<4>(tr, t + 1);
+        trace_detail::capture<1, trace::PassProd>(e4);
         float rmax[RowGroups];
         const int quad_lane = lane & 3;
         CUTE_UNROLL
@@ -330,7 +338,7 @@ __device__ __forceinline__ void produce(
                     s.alpha[slot * BM + j * 8 + mi] = alpha[j];
             }
         }
-        trace_detail::mark<7, 3>(tr, t + 1);
+        trace_detail::capture<3, trace::PassProd>(e7);
         float sums[RowGroups];
         CUTE_UNROLL
         for (int j = 0; j < RowGroups; ++j) {
@@ -349,14 +357,20 @@ __device__ __forceinline__ void produce(
         }
         __syncwarp();
         __ppu_barrier_arrive(PReady + slot, Threads, 15u);
-        trace_detail::mark<5>(tr, t + 1);
+        trace_detail::capture<1, trace::PassSync | trace::PassProd>(e5);
         CUTE_UNROLL
         for (int j = 0; j < RowGroups; ++j)
             normalizer[j] = normalizer[j] * alpha[j] + sums[j];
+        if constexpr (ProdTileTrace) {
+            trace_detail::flush_row(row_ptr, e0, e1, e2, e3, e4, e5, e6, e7);
+            if (row_ptr)
+                row_ptr += trace::Events;
+        }
     }
 
     constexpr int EndRow = trace::MaxTiles + 1;
-    trace_detail::mark<0>(tr, EndRow);
+    unsigned *__restrict__ end_ptr = wbase ? (wbase + EndRow * trace::Events) : nullptr;
+    trace_detail::mark_row<0, 1, trace::PassMacro>(end_ptr);
     CUTE_UNROLL
     for (int j = 0; j < RowGroups; ++j) {
         normalizer[j] += __shfl_xor_sync(0xffffffff, normalizer[j], 1);
@@ -379,7 +393,7 @@ __device__ __forceinline__ void produce(
             sum += s.psum[w * BM + gt];
         s.sum[gt] = sum;
     }
-    trace_detail::mark<1>(tr, EndRow);
+    trace_detail::mark_row<1, 1, trace::PassMacro>(end_ptr);
 }
 
 struct NextTask {
@@ -395,6 +409,7 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
     constexpr int MR = BM / 16, RowGroups = BM / 8, VFragments = 4;
     constexpr int VSlots = 2;
     const int lane = gt & 31, warp = COOP_UNIF(gt >> 5), mi = lane >> 2;
+    unsigned *__restrict__ wbase = trace_detail::warp_base(tr);
     KvGatherer<GatherLanes> gatherer(gt);
     if (tiles > 1) {
         gatherer.gather(s, kv, kvrows, 1);
@@ -402,7 +417,7 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
         cp_async_wait<0>();
     }
     __ppu_barrier_sync(InitialKvReady, Threads, 15u);
-    trace_detail::mark<3>(tr, 0);
+    trace_detail::mark_row<3, 1, trace::PassMacro>(wbase);
 
     MP_N128 mp;
     auto tp = mp.get_slice(gt);
@@ -417,8 +432,14 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
     static_assert(size(rv) * sizeof(F8) == sizeof(raw_v[0]));
     auto row_group = [](int e) { return ((e >> 3) % MR) * 2 + ((e >> 1) & 1); };
 
+    constexpr bool ConsTileTrace =
+        FLASHMLA_TRACE > 0 && ((FLASHMLA_TRACE_MASK & (trace::PassSync | trace::PassCons)) != 0);
+    unsigned *__restrict__ row_ptr = ConsTileTrace && wbase ? (wbase + trace::Events) : nullptr;
+    unsigned prev_end_clk = 0;
+    trace_detail::capture<1, trace::PassSync | trace::PassCons>(prev_end_clk);
     for (int t = 0; t < tiles; ++t) {
         const int slot = t & 1;
+        unsigned e0 = prev_end_clk, e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0;
         // InitialKvReady covers KV(0) and KV(1). For later tiles, PReady(t-1)
         // follows every consumer warp's async wait for KV(t) in tile t-2.
         auto *kv_base = s.k + s.kv_slot(t) * BN * D;
@@ -445,18 +466,17 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
                 COOP_LDM(reinterpret_cast<uint32_t *>(&rp(0, m, k & 1)),
                     pt + (k >> 1) * BM * 4 + m * 64 + (k & 1) * 2, 1, 32);
         };
-        trace_detail::mark<0>(tr, t + 1);
         __ppu_barrier_sync(PReady + slot, Threads, 15u);
-        trace_detail::mark<1>(tr, t + 1);
+        trace_detail::capture<1, trace::PassSync | trace::PassCons>(e1);
         if (t + 2 < tiles) {
             // Every consumer warp has finished PV(t-1) after passing PReady(t),
             // so this gather can reuse its KV slot while QK(t+1) runs.
-            trace_detail::mark<4, 2>(tr, t + 1);
+            e4 = e1;
             gatherer.gather(s, kv, kvrows, t + 2);
             cp_async_fence();
-            trace_detail::mark<5>(tr, t + 1);
+            trace_detail::capture<1, trace::PassCons>(e5);
         } else if (next.q) {
-            trace_detail::mark<4, 2>(tr, t + 1);
+            e4 = e1;
             if (t + 2 == tiles) {
                 stage_query<BM, G>(s.k + next.origin * BN * D, next.q, next.stride, BM, gt);
                 stage_indices<G>(s.idx, next.ids, MaxTopk, gt);
@@ -466,7 +486,7 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
                 gatherer.gather(target, kv, kvrows, 0, next.length);
             }
             cp_async_fence();
-            trace_detail::mark<5>(tr, t + 1);
+            trace_detail::capture<1, trace::PassCons>(e5);
         }
         float factors[RowGroups];
         if (t > 0) {
@@ -485,7 +505,7 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
                 acc(e) *= factors[row_group(e)];
         }
         __ppu_sched_bound();
-        trace_detail::mark<2>(tr, t + 1);
+        trace_detail::capture<1, trace::PassCons>(e2);
         CUTE_UNROLL
         for (int k = 0; k < BN / 32; ++k) {
             unpack_v(k & 1);
@@ -495,22 +515,32 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
             if (k + 2 < BN / 32)
                 load_p(k + 2);
         }
-        trace_detail::mark<6>(tr, t + 1);
+        trace_detail::capture<1, trace::PassSync | trace::PassCons>(e6);
         if (t + 2 < tiles) {
             cp_async_wait<0>();
             // Publish KV(t+2) and release the P slot shared by t and t+2.
             __ppu_barrier_arrive(PrefetchedKvReady + ((t + 2) & 1), Threads, 15u);
-            trace_detail::mark<7>(tr, t + 1);
+            trace_detail::capture<1, trace::PassSync | trace::PassCons>(e7);
+            prev_end_clk = e7;
         } else if (next.q) {
             cp_async_wait<0>();
-            trace_detail::mark<7, 2>(tr, t + 1);
+            trace_detail::capture<1, trace::PassSync | trace::PassCons>(e7);
+            prev_end_clk = e7;
+        } else {
+            prev_end_clk = e6;
+        }
+        if constexpr (ConsTileTrace) {
+            trace_detail::flush_row(row_ptr, e0, e1, e2, e3, e4, e5, e6, e7);
+            if (row_ptr)
+                row_ptr += trace::Events;
         }
     }
 
     constexpr int EndRow = trace::MaxTiles + 1;
-    trace_detail::mark<0>(tr, EndRow);
+    unsigned *__restrict__ end_ptr = wbase ? (wbase + EndRow * trace::Events) : nullptr;
+    trace_detail::mark_row<0, 1, trace::PassMacro>(end_ptr);
     __ppu_barrier_sync(0, Threads, 15u);
-    trace_detail::mark<1>(tr, EndRow);
+    trace_detail::mark_row<1, 1, trace::PassMacro>(end_ptr);
     float inv[RowGroups];
     CUTE_UNROLL
     for (int j = 0; j < RowGroups; ++j) {
@@ -553,7 +583,7 @@ __device__ __forceinline__ void consume(StateN128 s, cutlass::bfloat16_t *out, c
                 uint32_t(a.raw()) | (uint32_t(b.raw()) << 16);
         }
     }
-    trace_detail::mark<2>(tr, EndRow);
+    trace_detail::mark_row<2, 1, trace::PassMacro>(end_ptr);
 }
 
 template <int BM, int Prefix, int KSlots, int GatherLanes>
@@ -575,7 +605,8 @@ __device__ __forceinline__ void run_task(const F8 *q, const F8 *kv,
         maxima += output_row;
 
 #if FLASHMLA_TRACE
-    trace_detail::mark<0>(tr, 0);
+    unsigned *__restrict__ wbase = trace_detail::warp_base(tr);
+    trace_detail::mark_row<0, 1, trace::PassMacro>(wbase);
     if (tid == 0) {
         if (unsigned *h = tr) {
             h[0] = blockIdx.x + 1;
@@ -585,7 +616,9 @@ __device__ __forceinline__ void run_task(const F8 *q, const F8 *kv,
             h[4] = __ppu_read_clock();
             h[5] = unsigned(tiles);
             h[6] = unsigned(Threads / 32);
-            h[7] = unsigned(staged) | (unsigned(next.q != nullptr) << 1);
+            h[7] = unsigned(staged) | (unsigned(next.q != nullptr) << 1) |
+                   (unsigned(FLASHMLA_TRACE_MASK & 0xff) << 8) |
+                   (unsigned(FLASHMLA_TRACE & 0xf) << 16);
         }
     }
 #endif
@@ -602,7 +635,9 @@ __device__ __forceinline__ void run_task(const F8 *q, const F8 *kv,
     }
     prepare_indices<Threads>(s.idx, async_ids ? s.idx : ids, width, length, kvrows, tid);
     __ppu_barrier_sync(0, Threads, 15u);
-    trace_detail::mark<1>(tr, 0);
+#if FLASHMLA_TRACE
+    trace_detail::mark_row<1, 1, trace::PassMacro>(wbase);
+#endif
     if (COOP_UNIF(tid < G)) {
         produce<BM, Prefix, KSlots, GatherLanes>(s, kv, kvrows, tiles, scale, gt, tr, staged);
         __ppu_barrier_sync(0, Threads, 15u);
@@ -642,7 +677,13 @@ __global__ __launch_bounds__(512, 1) void attention_kernel(const F8 *q, const F8
         const int length = length_for(query);
         const int tiles = max(1, (length + BN - 1) / BN);
         const int successor = task + stride;
-        unsigned *tr = trace_detail::cta_base(task / gridDim.x);
+        const unsigned wave = unsigned(task / gridDim.x);
+        unsigned *tr = trace_detail::cta_base(wave);
+#if FLASHMLA_TRACE
+        unsigned *__restrict__ wbase = trace_detail::warp_base(tr);
+        if (wave == 0)
+            trace_detail::write_anchor(wbase);
+#endif
         NextTask next{};
         if (successor < tasks && tiles >= 2 && !(reinterpret_cast<uintptr_t>(ids) & 7u)) {
             const int next_query = query_for(successor);
@@ -655,7 +696,13 @@ __global__ __launch_bounds__(512, 1) void attention_kernel(const F8 *q, const F8
         run_task<BM, Prefix, KSlots, GatherLanes>(q, kv, ids, out, maxima, lse, sink,
             scale, outscale, width, kvrows, heads, qstride_t, qstride_h, lse_queries, query, group * BM,
             length, tiles, state, staged, next, tr);
-        trace_detail::mark<3>(tr, trace::MaxTiles + 1);
+#if FLASHMLA_TRACE
+        unsigned *__restrict__ end_ptr =
+            wbase ? (wbase + (trace::MaxTiles + 1) * trace::Events) : nullptr;
+        trace_detail::mark_row<3, 1, trace::PassMacro>(end_ptr);
+        if (successor >= tasks)
+            trace_detail::write_anchor(end_ptr);
+#endif
         if (successor >= tasks)
             break;
         __ppu_barrier_sync(0, Threads, 15u);

@@ -138,21 +138,35 @@ void run_native_fp8_attention_window(const flashmla::sparse_native_fp8::Attentio
 void run_native_fp8_attention_merge(const flashmla::sparse_native_fp8::MergeParams &params);
 
 // Timeline tracing for both the H96 WS kernel and the BM48 wide-scan STD kernel
-// (FLASHMLA_TRACE=1 or 2, default 0 = compiled out; 1 marks existing barriers,
-// 2 adds detail events). Every 2^shift-th CTA (by blockIdx) up to max_ctas writes
-// the low 32 bits of the PPU clock into a fixed slot per (warp, row, event): no
-// counters, no atomics, one 4-byte store per warp per event. Unsampled CTAs skip
-// the marks through a CTA-uniform test. A slot left at 0 was not hit.
+// (FLASHMLA_TRACE=1/2/3, default 0 = compiled out).
+// Optional orthogonal pass bitmask FLASHMLA_TRACE_MASK (ws_n128):
+//   bit 0 (1): task macro (init / epilogue / handoff)
+//   bit 1 (2): sync boundaries (wait_KV / wait_P / wait_cp)
+//   bit 2 (4): producer detail (QK / mask / pmax / softmax / sums)
+//   bit 3 (8): consumer detail (gather / load_P+rescale / PV / next_task)
+// Default mask = 0xF (all enabled when FLASHMLA_TRACE > 0).
+// Every 2^shift-th CTA (by blockIdx) up to max_ctas records lane-0 timestamps
+// into a fixed slot per (warp, row, event): no counters, no atomics.
 //   CTA region: Header u32 words, then Warps x Rows x Events u32 slots.
 //   Header: [0] blockIdx + 1, [1] query, [2] head (WS) / head group (STD),
-//           [3] length, [4] clock at entry (thread 0), [5] tiles, [6] warps.
+//           [3] length, [4] clock at entry (thread 0), [5] tiles, [6] warps,
+//           [7] flags (bit 0: staged, bit 1: next prefetch, bits 8..15: mask, bits 16..19: level).
 //   Row 0: startup, rows 1..MaxTiles: KV tile t = row - 1, row MaxTiles + 1: end.
+//   For ws_n128, EndRow also carries warp entry/exit wall-clock calibration anchors
+//   on warp 0 slots [4..7] (or per-warp header) — see ws::trace_detail::anchor.
 #ifndef FLASHMLA_TRACE
 #define FLASHMLA_TRACE 0
+#endif
+#ifndef FLASHMLA_TRACE_MASK
+#define FLASHMLA_TRACE_MASK 0xF
 #endif
 namespace flashmla::sparse_native_fp8::trace {
 inline constexpr int Header = 8, Warps = 16, MaxTiles = 32, Rows = MaxTiles + 2, Events = 8;
 inline constexpr int CtaSlots = Header + Warps * Rows * Events;
+inline constexpr int PassMacro = 1 << 0;
+inline constexpr int PassSync = 1 << 1;
+inline constexpr int PassProd = 1 << 2;
+inline constexpr int PassCons = 1 << 3;
 struct Config {
     unsigned *buf;
     int shift;
@@ -1867,15 +1881,124 @@ __device__ __forceinline__ unsigned *cta_base(unsigned wave = 0) {
     return nullptr;
 #endif
 }
-template <int Ev, int Level = 1> __device__ __forceinline__ void mark(unsigned *tr, int row) {
+
+// Compute this warp's base pointer once outside hot loops (analogous to WeaveProfiler's
+// single per-warp cursor). All lanes in the warp get the exact same uniform pointer.
+__device__ __forceinline__ unsigned *warp_base(unsigned *tr) {
+#if FLASHMLA_TRACE
+    namespace T = flashmla::sparse_native_fp8::trace;
+    if (!tr)
+        return nullptr;
+    return tr + T::Header + COOP_UNIF(int(threadIdx.x >> 5)) * T::Rows * T::Events;
+#else
+    (void)tr;
+    return nullptr;
+#endif
+}
+
+// Read warp-uniform 32-bit cycle clock into a scalar register.
+// Note on PPU hgcc: `asm volatile("" ::: "memory")` lowers to a full hardware
+// `vmem.fence.blk + smem.fence.blk + s.wait tsmcnt(0)`! Never emit it around
+// `__ppu_read_clock()` — `__ppu_read_clock()` itself is already an un-reorderable
+// `smem.get.time` intrinsic ordered with respect to `__ppu_barrier_sync` / `cp_async_wait`.
+__device__ __forceinline__ unsigned stamp() {
+#if FLASHMLA_TRACE
+    return COOP_UNIF(__ppu_read_clock());
+#else
+    return 0u;
+#endif
+}
+
+// Streaming 16-byte vector store for lane 0 only (avoids 32-lane duplicate global stores
+// and L1/L2 pollution, matching WeaveProfiler's st.global.cs.v4.u32).
+__device__ __forceinline__ void flush_row(unsigned *__restrict__ row_ptr,
+                                          unsigned e0, unsigned e1, unsigned e2, unsigned e3,
+                                          unsigned e4, unsigned e5, unsigned e6, unsigned e7) {
+#if FLASHMLA_TRACE
+    if (row_ptr && (threadIdx.x & 31) == 0) {
+        __stcs(reinterpret_cast<uint4 *>(row_ptr + 0), make_uint4(e0, e1, e2, e3));
+        __stcs(reinterpret_cast<uint4 *>(row_ptr + 4), make_uint4(e4, e5, e6, e7));
+    }
+#else
+    (void)row_ptr, (void)e0, (void)e1, (void)e2, (void)e3, (void)e4, (void)e5, (void)e6, (void)e7;
+#endif
+}
+
+// Half-row streaming 16-byte vector store for lane 0 (events 0..3 or 4..7).
+template <int Half = 0>
+__device__ __forceinline__ void flush_half(unsigned *__restrict__ row_ptr,
+                                           unsigned a, unsigned b, unsigned c, unsigned d) {
+#if FLASHMLA_TRACE
+    static_assert(Half == 0 || Half == 1);
+    if (row_ptr && (threadIdx.x & 31) == 0)
+        __stcs(reinterpret_cast<uint4 *>(row_ptr + Half * 4), make_uint4(a, b, c, d));
+#else
+    (void)row_ptr, (void)a, (void)b, (void)c, (void)d;
+#endif
+}
+
+// Single-slot streaming 4-byte store (lane 0 only) for cold paths (init / epilogue / legacy WS).
+template <int Ev, int Level = 1, int Mask = 0xF>
+__device__ __forceinline__ void mark(unsigned *tr, int row) {
 #if FLASHMLA_TRACE
     namespace T = flashmla::sparse_native_fp8::trace;
     static_assert(Ev < T::Events);
-    if constexpr (Level <= FLASHMLA_TRACE) {
-        if (tr)
-            tr[T::Header + (COOP_UNIF(int(threadIdx.x >> 5)) * T::Rows + row) * T::Events + Ev] =
-                __ppu_read_clock();
+    if constexpr (Level <= FLASHMLA_TRACE && (Mask & FLASHMLA_TRACE_MASK) != 0) {
+        if (tr) {
+            const unsigned clk = stamp();
+            if ((threadIdx.x & 31) == 0)
+                __stcs(tr + T::Header + (COOP_UNIF(int(threadIdx.x >> 5)) * T::Rows + row) * T::Events + Ev,
+                       clk);
+        }
     }
+#else
+    (void)tr, (void)row;
+#endif
+}
+
+// Single-slot streaming store using a precomputed warp_base (zero warp/row multiply in hot code).
+template <int Ev, int Level = 1, int Mask = 0xF>
+__device__ __forceinline__ void mark_row(unsigned *__restrict__ row_ptr) {
+#if FLASHMLA_TRACE
+    namespace T = flashmla::sparse_native_fp8::trace;
+    static_assert(Ev < T::Events);
+    if constexpr (Level <= FLASHMLA_TRACE && (Mask & FLASHMLA_TRACE_MASK) != 0) {
+        if (row_ptr) {
+            const unsigned clk = stamp();
+            if ((threadIdx.x & 31) == 0)
+                __stcs(row_ptr + Ev, clk);
+        }
+    }
+#else
+    (void)row_ptr;
+#endif
+}
+
+// Capture a clock stamp into a local scalar register inside a tile loop (zero global store!).
+template <int Level = 1, int Mask = 0xF>
+__device__ __forceinline__ void capture(unsigned &dst) {
+#if FLASHMLA_TRACE
+    if constexpr (Level <= FLASHMLA_TRACE && (Mask & FLASHMLA_TRACE_MASK) != 0)
+        dst = stamp();
+#else
+    (void)dst;
+#endif
+}
+
+// Record a 64-bit global wall-clock + 32-bit cycle anchor pair (entry or exit) into a row's
+// upper 4 words [4..7] = {wall_lo, wall_hi, clk_lo, 0} on lane 0.
+// Note: on M890P, `%globaltimer` is derived from `smem.get.time` * 2/3, so we record
+// the raw 64-bit `clock64()` directly as {clk64_lo, clk64_hi, clk32, 0} — avoiding the
+// 64-bit division/branch expansion while still catching any 32-bit wrap.
+__device__ __forceinline__ void write_anchor(unsigned *__restrict__ row_ptr) {
+#if FLASHMLA_TRACE
+    if (row_ptr && (threadIdx.x & 31) == 0) {
+        const uint64_t clk64 = __ppu_read_clock64();
+        __stcs(reinterpret_cast<uint4 *>(row_ptr + 4),
+               make_uint4(unsigned(clk64), unsigned(clk64 >> 32), unsigned(clk64), 0u));
+    }
+#else
+    (void)row_ptr;
 #endif
 }
 } // namespace trace_detail
