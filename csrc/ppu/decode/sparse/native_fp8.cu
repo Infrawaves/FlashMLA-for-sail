@@ -506,7 +506,10 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
     // This CTA's trace region (nullptr when not sampled or tracing is compiled out).
 #if FLASHMLA_TRACE
     unsigned *const tr = trace_detail::cta_base();
-    trace_detail::mark<0>(tr, 0); // warp entered the kernel
+    namespace T = flashmla::sparse_native_fp8::trace;
+    auto *wbase = trace_detail::warp_base(tr);
+    trace_detail::write_anchor(wbase);
+    trace_detail::mark_row<0, 1, T::PassMacro>(wbase);
     if (tid == 0) {
         if (unsigned *h = tr) {
             h[0] = blockIdx.x + 1;
@@ -516,6 +519,8 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
             h[4] = __ppu_read_clock();
             h[5] = unsigned(max(1, (length + 63) / 64));
             h[6] = unsigned(Threads / 32);
+            h[7] = unsigned(FLASHMLA_TRACE_MASK & 0xff) << 8 | unsigned(FLASHMLA_TRACE & 15) << 16 |
+                   unsigned(ConsumerPrefetch && Stages == 3) << 2;
         }
     }
 #else
@@ -602,7 +607,9 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
             s.idx[2048 + (i >> 5)] = int(valid);
     }
     __ppu_barrier_sync(0, Threads, 15u);
-    trace_detail::mark<1>(tr, 0); // Q and indices staged
+#if FLASHMLA_TRACE
+    trace_detail::mark_row<1, 1, T::PassMacro>(wbase);
+#endif
     if (COOP_UNIF((role<BM>())) == 0) {
         AttentionPipeline::template produce<D, Stages, BM, true, Prefix, Dual, false, GatherLanes>(
             s, kv, length, kvrows, scale, extra, primary_rows, nullptr, 0, 0, 0, 0, 0, tr);
@@ -618,6 +625,11 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32, BM <= 32 ? 2 : 1) void nati
     } else
         AttentionPipeline::template consume<D, Stages, BM, Rows, Late, 0, GatherLanes>(
             s, out, sink, length, outscale, active, kv, kvrows, tr);
+#if FLASHMLA_TRACE
+    auto *end = wbase ? wbase + (T::MaxTiles + 1) * T::Events : nullptr;
+    trace_detail::mark_row<3, 1, T::PassMacro>(end);
+    trace_detail::write_anchor(end);
+#endif
 }
 
 template <int D, int ST, int BM, int Rows = 1, bool Late = false, int Prefix = 0, bool Dual = false,
@@ -626,6 +638,8 @@ void launch_attention(const flashmla::sparse_native_fp8::AttentionParams &params
     constexpr int Smem =
         flashmla::sparse_native_fp8::ws::Pipeline<DecodePolicy, PairedV, ConsumerPrefetch>::template
         smem_bytes<D, ST, BM, true>() + (Prefix ? BM * (D - Prefix * 32) - 24 : 0);
+    if constexpr (ConsumerPrefetch && ST == 3 && BM == 32 && D == 576 && Prefix == 14)
+        static_assert(Smem == 129024, "H96 BM32 must fit two CTAs per CU");
     auto kernel = native_fp8_attention_kernel<D, ST, BM, Rows, Late, Prefix, Dual, Gated,
                                               GatherLanes, PairedV, ConsumerPrefetch>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Smem);
@@ -858,6 +872,13 @@ void run_native_fp8_attention_ws(const flashmla::sparse_native_fp8::AttentionPar
         const bool streaming_pool = params.cache_bytes <= 0 ||
             int64_t(params.kvrows) * params.dim >
                 int64_t(FLASHMLA_H96_WS_WIDE_L2_MULT) * params.cache_bytes;
+        // Use two resident CTAs for small KV pools (up to 16K rows). Unlike
+        // the persistent loader, this path uses packed Q addressing.
+        const bool contiguous_q = params.qsh == params.dim && params.qst == params.heads * params.dim;
+        if (contiguous_q && !streaming_pool && params.queries <= 2048 && params.kvrows <= 16384) {
+            launch_attention<576, 3, 32, 1, false, 14, false, false, 4, true, true>(params);
+            return;
+        }
         namespace n128 = flashmla::sparse_native_fp8::ws_n128;
         constexpr int BM = 48, Prefix = 14, KSlots = 4;
         const auto *dev = flashmla::sparse_native_fp8::device_properties();

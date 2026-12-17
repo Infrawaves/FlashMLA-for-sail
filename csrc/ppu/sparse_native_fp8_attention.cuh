@@ -139,7 +139,7 @@ void run_native_fp8_attention_merge(const flashmla::sparse_native_fp8::MergePara
 
 // Timeline tracing for both the H96 WS kernel and the BM48 wide-scan STD kernel
 // (FLASHMLA_TRACE=1/2/3, default 0 = compiled out).
-// Optional orthogonal pass bitmask FLASHMLA_TRACE_MASK (ws_n128):
+// Optional orthogonal pass bitmask FLASHMLA_TRACE_MASK (WS):
 //   bit 0 (1): task macro (init / epilogue / handoff)
 //   bit 1 (2): sync boundaries (wait_KV / wait_P / wait_cp)
 //   bit 2 (4): producer detail (QK / mask / pmax / softmax / sums)
@@ -152,8 +152,8 @@ void run_native_fp8_attention_merge(const flashmla::sparse_native_fp8::MergePara
 //           [3] length, [4] clock at entry (thread 0), [5] tiles, [6] warps,
 //           [7] flags (bit 0: staged, bit 1: next prefetch, bits 8..15: mask, bits 16..19: level).
 //   Row 0: startup, rows 1..MaxTiles: KV tile t = row - 1, row MaxTiles + 1: end.
-//   For ws_n128, EndRow also carries warp entry/exit wall-clock calibration anchors
-//   on warp 0 slots [4..7] (or per-warp header) — see ws::trace_detail::anchor.
+//   WS records per-warp entry/exit clock64 anchors in the startup and end rows
+//   in slots [4..7]. Flag bit 2 identifies the BM32 early-gather event order.
 #ifndef FLASHMLA_TRACE
 #define FLASHMLA_TRACE 0
 #endif
@@ -2310,11 +2310,12 @@ struct Pipeline {
         if constexpr (ReuseQ && !early_init_kv0<Stages>()) {
             producer_sync<G>();
         }
-        trace_detail::mark<2>(tr, 0); // Q fragments in registers
+        unsigned *wbase = trace_detail::warp_base(tr);
+        trace_detail::mark_row<2, 1, trace::PassMacro>(wbase); // Q fragments in registers
         if constexpr (early_init_kv0<Stages>()) {
             cp_async_wait<0>();
             __ppu_barrier_sync(InitialKvReady, Threads, 15u);
-            trace_detail::mark<3>(tr, 0); // KV(0) and KV(1) resident
+            trace_detail::mark_row<3, 1, trace::PassMacro>(wbase); // KV(0) and KV(1) resident
         } else if constexpr (ConsumerPrefetch) {
             static_assert(ReuseQ && !Dual && !Fold);
             // Both roles may overwrite Q's shared storage only after every
@@ -2324,7 +2325,7 @@ struct Pipeline {
             cp_async_fence();
             cp_async_wait<0>();
             __ppu_barrier_sync(InitialKvReady, Threads, 15u);
-            trace_detail::mark<3>(tr, 0); // KV(0) and KV(1) resident
+            trace_detail::mark_row<3, 1, trace::PassMacro>(wbase); // KV(0) and KV(1) resident
         } else if constexpr (EarlyKv) {
             // Tile 0 is the older group; tile 1 may remain in flight.
             if constexpr (Stages == 3)
@@ -2338,12 +2339,18 @@ struct Pipeline {
             cp_async_wait<0>();
             producer_sync<G>();
         }
+        constexpr bool H96 = D == 576 && BM == 32 && Prefix == 14 && early_gather<Stages>() && !Fold && !Dual;
         // All N warps observe the same online maximum. Keep each warp's share of
         // the normalizer local and reduce it only after the final KV tile.
         float running_max0 = Neg, running_max1 = Neg, normalizer0 = 0.f, normalizer1 = 0.f;
+        constexpr int SyncMask = trace::PassSync | trace::PassProd;
+        constexpr bool TileTrace = FLASHMLA_TRACE && (FLASHMLA_TRACE_MASK & SyncMask);
+        unsigned *cursor = TileTrace && wbase ? wbase + trace::Events : nullptr;
         for (int t = 0; t < tiles; t++) {
             const int slot = t & 1;
-            trace_detail::mark<0, 2>(tr, t + 1); // tile begin / start waiting for KV(t)
+            unsigned e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0;
+            if (t >= (ConsumerPrefetch || Stages == 3 ? 2 : 1))
+                trace_detail::capture<1, SyncMask>(e0);
             if constexpr (ConsumerPrefetch) {
                 // Ready(t) also proves the consumer has finished reading P(t-2).
                 if (t >= 2)
@@ -2364,7 +2371,7 @@ struct Pipeline {
                     cp_async_fence();
                 }
             }
-            trace_detail::mark<1>(tr, t + 1); // KV(t) available, QK starts
+            trace_detail::capture<1, SyncMask>(e1); // KV(t) available, QK starts
             auto sp = make_tensor(make_smem_ptr(s.p + slot * M * N), LP<BM>{});
             auto scores = tq.partition_fragment_C(sp);
             auto scores1 = tq.partition_fragment_C(sp);
@@ -2411,6 +2418,7 @@ struct Pipeline {
                                 scores);
                     }
             }
+            trace_detail::capture<1, trace::PassProd>(e2); // QK
             float mx0 = Neg, mx1 = Neg;
             if constexpr (Policy::IndexBitmap) {
                 unsigned valid0, valid1;
@@ -2440,6 +2448,7 @@ struct Pipeline {
                     }
                 }
             }
+            trace_detail::capture<2, trace::PassProd>(e6); // bitmap mask
             CUTE_UNROLL
             for (int e = 0; e < 8; e++) {
                 if constexpr (!Policy::IndexBitmap) {
@@ -2457,7 +2466,6 @@ struct Pipeline {
                 mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffff, mx0, delta));
                 mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffff, mx1, delta));
             }
-            trace_detail::mark<2, 2>(tr, t + 1); // QK MMA results consumed (mask + warp max done)
             // For a full H16 tile, unconditional PV rescaling is cheaper than
             // maintaining an atomic change flag and branching in the consumer.
             // Multiplication by one preserves the existing output exactly.
@@ -2470,9 +2478,9 @@ struct Pipeline {
                 s.pmax[wn * M + r0] = mx0;
                 s.pmax[wn * M + r1] = mx1;
             }
-            trace_detail::mark<3, 2>(tr, t + 1); // arrive at the cross-warp max barrier
+            trace_detail::capture<1, trace::PassProd>(e3); // arrive at the cross-warp max barrier
             producer_sync<G>();
-            trace_detail::mark<4>(tr, t + 1); // barrier released, softmax starts
+            trace_detail::capture<1, trace::PassProd>(e4); // barrier released, softmax starts
             const float tile0 = fmaxf(fmaxf(s.pmax[r0], s.pmax[M + r0]),
                                     fmaxf(s.pmax[2 * M + r0], s.pmax[3 * M + r0])) *
                                 scale;
@@ -2494,49 +2502,86 @@ struct Pipeline {
                         atomicOr(s.flag + slot, 1);
                 }
             }
+            trace_detail::capture<2, trace::PassProd>(e7); // max and alpha
             float sums[2] = {0, 0};
-            auto cp = tq.partition_C(sp);
-            auto pxy = tq.partition_C(make_identity_tensor(Shape<Int<BM>, _64>{}));
-            CUTE_UNROLL
-            for (int e = 0; e < 8; e += 2) {
-                const int which = (e >> 1) & 1;
-                const float bias = LogP - (which ? running_max1 : running_max0);
-                const float a = (DbgSkip & 8) ? fmaf(scores(e), scale, bias) : exp2f(fmaf(scores(e), scale, bias)),
-                            b = (DbgSkip & 8) ? fmaf(scores(e + 1), scale, bias) : exp2f(fmaf(scores(e + 1), scale, bias));
-                sums[which] += a + b;
-                auto *dst = &cp(e);
-                if constexpr (PairedV)
-                    dst = &sp(get<0>(pxy(e)), PairedVLoad::column(int(get<1>(pxy(e)))));
-                *reinterpret_cast<__nv_fp8x2_storage_t *>(dst) =
-                    flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(a, b));
+            if constexpr (H96) {
+                // The column rotation puts the pair at +8 next to the first pair.
+                const int col = PairedVLoad::column(wn * 16 + (lane & 3) * 2);
+                CUTE_UNROLL
+                for (int j = 0; j < 2; ++j) {
+                    const int e = 2 * j;
+                    const float bias = LogP - (j ? running_max1 : running_max0);
+                    auto probability = [&](int i) {
+                        float x = fmaf(scores(i), scale, bias);
+                        return (DbgSkip & 8) ? x : exp2f(x);
+                    };
+                    const float a = probability(e), b = probability(e + 1);
+                    const float c = probability(e + 4), d = probability(e + 5);
+                    const uint16_t lo = pack_e4m3_pair(make_float2(a, b));
+                    const uint16_t hi = pack_e4m3_pair(make_float2(c, d));
+                    *reinterpret_cast<uint32_t *>(&sp(j ? r1 : r0, col)) = uint32_t(lo) | (uint32_t(hi) << 16);
+                    sums[j] = (a + b) + (c + d);
+                }
+            } else {
+                auto cp = tq.partition_C(sp);
+                auto pxy = tq.partition_C(make_identity_tensor(Shape<Int<BM>, _64>{}));
+                CUTE_UNROLL
+                for (int e = 0; e < 8; e += 2) {
+                    const int which = (e >> 1) & 1;
+                    const float bias = LogP - (which ? running_max1 : running_max0);
+                    const float a = (DbgSkip & 8) ? fmaf(scores(e), scale, bias) : exp2f(fmaf(scores(e), scale, bias)),
+                                b = (DbgSkip & 8) ? fmaf(scores(e + 1), scale, bias) : exp2f(fmaf(scores(e + 1), scale, bias));
+                    sums[which] += a + b;
+                    auto *dst = &cp(e);
+                    if constexpr (PairedV)
+                        dst = &sp(get<0>(pxy(e)), PairedVLoad::column(int(get<1>(pxy(e)))));
+                    *reinterpret_cast<__nv_fp8x2_storage_t *>(dst) =
+                        flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(a, b));
+                }
+                CUTE_UNROLL
+                for (int delta = 1; delta <= 2; delta *= 2) {
+                    sums[0] += __shfl_xor_sync(0xffffffff, sums[0], delta);
+                    sums[1] += __shfl_xor_sync(0xffffffff, sums[1], delta);
+                }
+                normalizer0 = normalizer0 * alpha0 + sums[0];
+                normalizer1 = normalizer1 * alpha1 + sums[1];
             }
-            CUTE_UNROLL
-            for (int delta = 1; delta <= 2; delta *= 2) {
-                sums[0] += __shfl_xor_sync(0xffffffff, sums[0], delta);
-                sums[1] += __shfl_xor_sync(0xffffffff, sums[1], delta);
-            }
-            normalizer0 = normalizer0 * alpha0 + sums[0];
-            normalizer1 = normalizer1 * alpha1 + sums[1];
-            // The ready barrier counts every producer and consumer warp. Its completion
-            // already orders the P/alpha stores before PV reads; no local group wait is
-            // needed now that the per-tile denominator reduction is gone.
+            // PV only needs P and alpha, not the lane-local denominator.
             __syncwarp();
             __ppu_barrier_arrive(PReady + slot, Threads, 15u);
-            trace_detail::mark<5>(tr, t + 1); // P(t) published
+            trace_detail::capture<1, SyncMask>(e5); // P(t) published
+            if constexpr (H96) {
+                normalizer0 = normalizer0 * alpha0 + sums[0];
+                normalizer1 = normalizer1 * alpha1 + sums[1];
+            }
             if constexpr (!ConsumerPrefetch) {
                 if (t + 1 < tiles) {
                     cp_async_wait<0>();
                     producer_sync<G>();
                 }
             }
+            if constexpr (TileTrace) {
+                trace_detail::flush_row(cursor, e0, e1, e2, e3, e4, e5, e6, e7);
+                if (cursor)
+                    cursor += trace::Events;
+            }
         }
-        trace_detail::mark<0>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // producer loop end
+        auto *end = wbase ? wbase + (trace::MaxTiles + 1) * trace::Events : nullptr;
+        trace_detail::mark_row<0, 1, trace::PassMacro>(end); // producer loop end
         // Consumer-prefetch publishes KV through PrefetchedKvReady instead of
         // VReleased. Drain only barriers actually used by this schedule.
         if constexpr (Policy::DrainReleases && !ConsumerPrefetch) {
             constexpr int Pending = (Stages == 3) ? 2 : 1;
             for (int t = max(0, tiles - Pending); t < tiles; ++t)
                 __ppu_barrier_sync(VReleased + (t & 1), Threads, 15u);
+        }
+        if constexpr (H96) {
+            // The four lanes of each row use identical alpha on every tile.
+            CUTE_UNROLL
+            for (int delta = 1; delta <= 2; delta *= 2) {
+                normalizer0 += __shfl_xor_sync(0xffffffff, normalizer0, delta);
+                normalizer1 += __shfl_xor_sync(0xffffffff, normalizer1, delta);
+            }
         }
         if ((lane & 3) == 0) {
             s.psum[wn * M + r0] = normalizer0;
@@ -2549,7 +2594,7 @@ struct Pipeline {
         producer_sync<G>();
         if (gt < M)
             s.sum[gt] = s.psum[gt] + s.psum[M + gt] + s.psum[2 * M + gt] + s.psum[3 * M + gt];
-        trace_detail::mark<1>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // softmax state reduced
+        trace_detail::mark_row<1, 1, trace::PassMacro>(end); // softmax state reduced
     }
 
     template <int D, int Stages, int BM, int Rows = 1, bool Late = false, int SinkHeads = 0,
@@ -2582,6 +2627,7 @@ struct Pipeline {
         const int vr = (lane & 3) * 4 + ((lane >> 2) & 3), vc = (warp / Rows) * 16 + (lane >> 4) * 4;
         const int voff = int(
             reinterpret_cast<unsigned char *>(&sk(vr, vc)) - reinterpret_cast<unsigned char *>(s.k));
+        unsigned *wbase = trace_detail::warp_base(tr);
         if constexpr (early_init_kv0<Stages>()) {
             static_assert(PairedV && !Late && Rows == 1);
             if (tiles > 1) {
@@ -2590,7 +2636,7 @@ struct Pipeline {
                 cp_async_wait<0>();
             }
             __ppu_barrier_sync(InitialKvReady, Threads, 15u);
-            trace_detail::mark<3>(tr, 0); // KV(0) and KV(1) resident
+            trace_detail::mark_row<3, 1, trace::PassMacro>(wbase); // KV(0) and KV(1) resident
         } else if constexpr (ConsumerPrefetch) {
             static_assert(PairedV && !Late && Rows == 1);
             // Slot 1 is disjoint from the Q/slot 0 alias. Start its copy while
@@ -2603,30 +2649,35 @@ struct Pipeline {
             if (tiles > 1)
                 cp_async_wait<0>();
             __ppu_barrier_sync(InitialKvReady, Threads, 15u);
-            trace_detail::mark<3>(tr, 0); // KV(0) and KV(1) resident
+            trace_detail::mark_row<3, 1, trace::PassMacro>(wbase); // KV(0) and KV(1) resident
         }
+        constexpr int SyncMask = trace::PassSync | trace::PassCons;
+        constexpr bool TileTrace = FLASHMLA_TRACE && (FLASHMLA_TRACE_MASK & SyncMask);
+        unsigned *cursor = TileTrace && wbase ? wbase + trace::Events : nullptr;
         for (int t = 0; t < tiles; t++) {
             const int slot = t & 1;
-            trace_detail::mark<0, 2>(tr, t + 1); // tile begin / start waiting for P(t)
+            unsigned e0 = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0;
             if constexpr (early_gather<Stages>()) {
                 // Publish first: the producer needs KV(t+1) as soon as it finishes
                 // tile t, and KV(t+1) (issued at the start of tile t-1) is the only
                 // copy group in flight. Tiles 0 and 1 were published by InitialKvReady.
                 if (t >= 1 && t + 1 < tiles) {
+                    // Early gather order: 3/7 wait/publish, 7/4 reuse barrier, 4/5 gather,
+                    // 5/0 prefetch V, 0/1 wait P, 1/2 load/rescale, 2/6 PV.
+                    trace_detail::capture<1, SyncMask>(e3);
                     cp_async_wait<0>();
                     __ppu_barrier_arrive(PrefetchedKvReady + ((t + 1) & 1), Threads, 15u);
-                    trace_detail::mark<7>(tr, t + 1); // KV(t+1) landed and published
+                    trace_detail::capture<1, SyncMask>(e7); // KV(t+1) landed and published
                 }
                 if (t + 2 < tiles) {
                     // Slot (t+2) % 3 last held KV(t-1); all consumer warps must be
                     // done with PV(t-1) before any warp overwrites it.
-                    trace_detail::mark<3, 2>(tr, t + 1);
                     if (t > 0)
                         __ppu_barrier_sync(ConsumerGatherReady, G, 15u);
-                    trace_detail::mark<4, 2>(tr, t + 1);
+                    trace_detail::capture<1, SyncMask>(e4);
                     gather_kv_tile<D, Stages, BM, GatherLanes>(s, kv, kvrows, t + 2, gt);
                     cp_async_fence();
-                    trace_detail::mark<5, 2>(tr, t + 1); // KV(t+2) copies issued
+                    trace_detail::capture<1, trace::PassCons>(e5); // KV(t+2) copies issued
                 }
             }
             auto load_v = [&](int k) {
@@ -2671,8 +2722,9 @@ struct Pipeline {
                 load_v(0);
                 load_v(1);
             }
+            trace_detail::capture<1, SyncMask>(e0); // V prefetch is not wait_P
             __ppu_barrier_sync(PReady + slot, Threads, 15u);
-            trace_detail::mark<1>(tr, t + 1); // P(t) available
+            trace_detail::capture<1, SyncMask>(e1); // P(t) available
             // Consumer-prefetch rescales after the first (zero) accumulator;
             // producer-prefetch retains its existing maximum-change policy.
             const bool rescale = ConsumerPrefetch ? t > 0
@@ -2705,14 +2757,14 @@ struct Pipeline {
                     load(1);
                 }
                 __ppu_sched_bound();
-                trace_detail::mark<2, 2>(tr, t + 1); // rescale done, P/V loads issued
+                trace_detail::capture<1, trace::PassCons>(e2); // rescale done, P/V loads issued
                 if constexpr (early_gather<Stages>()) {
                     // Each accumulator element still adds K32 step 0 then step 1,
                     // so the result matches the two-stage schedule bit for bit.
                     CUTE_UNROLL
                     for (int k = 0; k < 2; k++)
                         gemm(mp, rp(_, _, k), rv(_, _, k), acc);
-                    trace_detail::mark<6>(tr, t + 1); // PV(t) MMA results available
+                    trace_detail::capture<1, SyncMask>(e6); // PV(t) MMA results available
                 } else if constexpr (ConsumerPrefetch) {
                     constexpr int Fragments = V / (G / (2 * Rows));
                     CUTE_UNROLL
@@ -2726,20 +2778,20 @@ struct Pipeline {
                             // fragment before issuing the next KV gather. All
                             // consumer warps must finish their V reads before
                             // any warp overwrites the shared slot.
-                            trace_detail::mark<3, 2>(tr, t + 1); // arrive at the consumer gather barrier
+                            trace_detail::capture<1, trace::PassCons>(e3); // arrive at the consumer gather barrier
                             __ppu_barrier_sync(ConsumerGatherReady, G, 15u);
-                            trace_detail::mark<4, 2>(tr, t + 1); // barrier released, gather starts
+                            trace_detail::capture<1, SyncMask>(e4); // barrier released, gather starts
                             gather_kv_tile<D, Stages, BM, GatherLanes>(s, kv, kvrows, t + 2, gt);
                             cp_async_fence();
-                            trace_detail::mark<5, 2>(tr, t + 1); // KV(t+2) copies issued
+                            trace_detail::capture<1, trace::PassCons>(e5); // KV(t+2) copies issued
                         }
                     }
                     gemm(mp, rp(_, _, 1), rv(_, _, 1), acc);
-                    trace_detail::mark<6>(tr, t + 1); // PV(t) MMA results available
+                    trace_detail::capture<1, SyncMask>(e6); // PV(t) MMA results available
                     if (t + 2 < tiles) {
                         cp_async_wait<0>();
                         __ppu_barrier_arrive(PrefetchedKvReady + slot, Threads, 15u);
-                        trace_detail::mark<7>(tr, t + 1); // KV(t+2) landed and published
+                        trace_detail::capture<1, SyncMask>(e7); // KV(t+2) landed and published
                     }
                 } else {
                     __ppu_barrier_arrive(VReleased + slot, Threads, 15u);
@@ -2749,10 +2801,16 @@ struct Pipeline {
                         gemm(mp, rp(_, _, k), rv(_, _, k), acc);
                 }
             }
+            if constexpr (TileTrace) {
+                trace_detail::flush_row(cursor, e0, e1, e2, e3, e4, e5, e6, e7);
+                if (cursor)
+                    cursor += trace::Events;
+            }
         }
-        trace_detail::mark<0>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // consumer loop end
+        auto *end = wbase ? wbase + (trace::MaxTiles + 1) * trace::Events : nullptr;
+        trace_detail::mark_row<0, 1, trace::PassMacro>(end); // consumer loop end
         __ppu_barrier_sync(0, Threads, 15u);
-        trace_detail::mark<1>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // final softmax state visible
+        trace_detail::mark_row<1, 1, trace::PassMacro>(end); // final softmax state visible
         float inv[M / 8];
         CUTE_UNROLL
         for (int j = 0; j < M / 8; j++) {
@@ -2769,6 +2827,27 @@ struct Pipeline {
         }
         if constexpr (PairedV)
             PairedVLoad::restore_output(acc);
+        if constexpr (early_gather<Stages>() && D == 576 && BM == 32 && Rows == 1) {
+            // PairedV rotates columns 0 and 8 into adjacent BF16 pairs.
+            if (active_heads == BM && (reinterpret_cast<uintptr_t>(out) & 7u) == 0) {
+                CUTE_UNROLL
+                for (int base = 0; base < size(acc); base += 8) {
+                    CUTE_UNROLL
+                    for (int j = 0; j < 2; ++j) {
+                        const int e = base + 2 * j;
+                        const float f = inv[row_group(e)];
+                        auto pair = [&](int i) {
+                            const cutlass::bfloat16_t a(acc(i) * f), b(acc(i + 1) * f);
+                            return uint32_t(a.raw()) | (uint32_t(b.raw()) << 16);
+                        };
+                        const int col = PairedVLoad::column(int(get<1>(xy(e))));
+                        *reinterpret_cast<uint2 *>(out + get<0>(xy(e)) * V + col) = make_uint2(pair(e), pair(e + 4));
+                    }
+                }
+                trace_detail::mark_row<2, 1, trace::PassMacro>(end);
+                return;
+            }
+        }
         CUTE_UNROLL
         for (int e = 0; e < size(acc); e += 2) {
             if constexpr (!Policy::FullHeadTile) {
@@ -2783,7 +2862,7 @@ struct Pipeline {
             *reinterpret_cast<uint32_t *>(out + get<0>(xy(e)) * V +
                 (PairedV ? PairedVLoad::column(col) : col)) = packed;
         }
-        trace_detail::mark<2>(tr, flashmla::sparse_native_fp8::trace::MaxTiles + 1); // output stores issued
+        trace_detail::mark_row<2, 1, trace::PassMacro>(end); // output stores issued
     }
 };
 
