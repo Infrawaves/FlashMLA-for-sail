@@ -557,6 +557,10 @@ dispatch_sparse_prefill_fp8_fwd(const flashmla::sparse_native_fp8::AttentionPara
 #undef LAUNCH
 }
 
+namespace flashmla_fp8_prefill_ws {
+void launch_h96(const flashmla::sparse_native_fp8::AttentionParams &params);
+}
+
 void run_sparse_prefill_fp8_fwd(const flashmla::sparse_native_fp8::AttentionParams &params) {
     if (params.queries == 0)
         return;
@@ -566,6 +570,14 @@ void run_sparse_prefill_fp8_fwd(const flashmla::sparse_native_fp8::AttentionPara
         params.qst == params.heads * params.dim && params.qsh == params.dim) {
         if (try_sparse_fp8_std(params) || try_sparse_prefill_fp8_ws(params))
             return;
+    }
+    // Three complete BM32 groups per query; other shapes keep the existing fallback.
+    if (params.heads == 96 && params.dim == 576 && !params.qbf && !params.extra &&
+        params.splits == 1 && params.width == flashmla::sparse_native_fp8::MaxTopk &&
+        params.qsh == params.dim && params.qst == params.heads * params.dim &&
+        params.queries >= 2 * params.compute_units) {
+        flashmla_fp8_prefill_ws::launch_h96(params);
+        return;
     }
     // Partial head groups cannot use the full-head prefill kernels. Reuse
     // the tail-masked WS pipeline for long lists instead of reloading Q for
@@ -1017,22 +1029,31 @@ bool try_sparse_fp8_std(const flashmla::sparse_native_fp8::AttentionParams &para
 
 namespace flashmla_fp8_prefill_ws {
 using namespace flashmla::sparse_native_fp8::ws;
-template <int D, int BM>
-using PrefillPipeline = flashmla::sparse_native_fp8::ws::Pipeline<PrefillPolicy, true, D == 512 && BM == 16>;
+template <int D, int BM, bool H96 = false>
+using PrefillPipeline = flashmla::sparse_native_fp8::ws::Pipeline<
+    std::conditional_t<H96, H96PrefillPolicy, PrefillPolicy>, true, H96 || (D == 512 && BM == 16)>;
+
 template <int D, int Stages, int BM, bool ReuseQ, int GatherLanes,
-          bool Split = false, bool PagedLse = false, bool QBF16 = false>
+          bool Split = false, bool PagedLse = false, bool QBF16 = false, bool H96 = false>
 __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32,
     BM == 32 ? 2 : 1) void flash_sparse_fp8_prefill_ws_kernel(const void *__restrict__ q_data,
     const F8 *__restrict__ kv, const int *__restrict__ ids, cutlass::bfloat16_t *__restrict__ out,
     float *maxima, float *lse, const float *sink, const int *lengths, float scale, float outscale,
     int width, int kvrows, int heads, int splits, int lse_queries) {
-    using Pipeline = PrefillPipeline<D, BM>;
+    using Pipeline = PrefillPipeline<D, BM, H96>;
     using Query = std::conditional_t<QBF16, cutlass::bfloat16_t, F8>;
     const Query *q = static_cast<const Query *>(q_data);
     constexpr int M = BM, G = (BM / 16) * 4 * 32, Threads = 2 * G;
-    const int tid = threadIdx.x, output_query = blockIdx.x, head = blockIdx.y * BM;
+    const int tid = threadIdx.x;
+    // Interleave the three head groups and issue the longest causal rows first.
+    const int output_query = H96 ? gridDim.x / 3 - 1 - blockIdx.x / 3 : blockIdx.x;
+    const int head = (H96 ? blockIdx.x % 3 : blockIdx.y) * BM;
     const int query = Split ? output_query / splits : output_query;
     const int part = Split ? output_query % splits : 0;
+    if constexpr (H96) {
+        width = flashmla::sparse_native_fp8::MaxTopk;
+        heads = 96;
+    }
     q += ((long)query * heads + head) * D;
     ids += (long)query * width;
     out += ((long)output_query * heads + head) * V;
@@ -1070,13 +1091,35 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32,
                 *reinterpret_cast<const uint128_t *>(q + r * D + c);
         }
     }
-    if constexpr (Pipeline::AsyncInputStaging)
+    if constexpr (Pipeline::AsyncInputStaging && !H96)
         cp_async_fence();
     if (tid < M) {
         s.max[tid] = Neg;
         s.sum[tid] = 0;
     }
-    if constexpr (Pipeline::AsyncInputStaging) {
+    if constexpr (H96) {
+        // The Q tail layout leaves s.idx aligned to 8 bytes rather than 16.
+        const bool async_ids = (reinterpret_cast<uintptr_t>(ids) & 7u) == 0;
+        // Widths are multiples of 64, so 8-byte copies cover each row exactly.
+        if (async_ids)
+            for (int i = tid * 2; i < width; i += Threads * 2)
+                // .cg copies are 16-byte only; 8-byte copies use the .ca form.
+                PPU_CP_ASYNC_CACHEALWAYS_ZFILL<uint64_t>::copy(
+                    *reinterpret_cast<const uint64_t *>(ids + i),
+                    *reinterpret_cast<uint64_t *>(s.idx + i), true);
+        cp_async_fence();
+        cp_async_wait<0>();
+        // The bitmap pass below reads indices copied by other threads.
+        if (async_ids)
+            __ppu_barrier_sync(0, Threads, 15u);
+        for (int i = tid; i < width; i += Threads) {
+            const int id = i < length ? (async_ids ? s.idx[i] : ids[i]) : -1;
+            s.idx[i] = id;
+            const unsigned valid = __ballot_sync(0xffffffff, (unsigned)id < (unsigned)kvrows);
+            if ((tid & 31) == 0)
+                s.idx[2048 + (i >> 5)] = int(valid);
+        }
+    } else if constexpr (Pipeline::AsyncInputStaging) {
         // Sparse widths are multiples of 64. A contiguous sliced index tensor
         // can still have an unaligned base, so retain scalar staging for it.
         const bool vector_indices = (reinterpret_cast<uintptr_t>(ids) & 15u) == 0;
@@ -1106,7 +1149,7 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32,
     }
     __ppu_barrier_sync(0, Threads, 15u);
     if (COOP_UNIF((role<BM>())) == 0) {
-        Pipeline::template produce<D, Stages, BM, ReuseQ, 0, false, false, GatherLanes>(
+        Pipeline::template produce<D, Stages, BM, ReuseQ, Pipeline::QPrefix, false, false, GatherLanes>(
             s, kv, length, kvrows, scale);
         __ppu_barrier_sync(0, Threads, 15u);
         const int gt = role_lane<BM>();
@@ -1126,19 +1169,31 @@ __global__ __launch_bounds__(2 * (BM / 16) * 4 * 32,
             s, out, sink, length, outscale, BM, kv, kvrows);
 }
 template <int D, int Stages, int BM = 64, bool ReuseQ = false, int GatherLanes = 0,
-          bool Split = false, bool PagedLse = false, bool QBF16 = false>
+          bool Split = false, bool PagedLse = false, bool QBF16 = false, bool H96 = false>
 void launch(const flashmla::sparse_native_fp8::AttentionParams &params) {
-    using Pipeline = PrefillPipeline<D, BM>;
+    using Pipeline = PrefillPipeline<D, BM, H96>;
     constexpr int Shared = Pipeline::template smem_bytes<D, Stages, BM, ReuseQ>();
-    auto kernel = flash_sparse_fp8_prefill_ws_kernel<D, Stages, BM, ReuseQ, GatherLanes, Split, PagedLse, QBF16>;
+    static_assert(!H96 || (Shared == 129024 && ReuseQ && !Split && !PagedLse && !QBF16));
+    auto kernel = flash_sparse_fp8_prefill_ws_kernel<D, Stages, BM, ReuseQ, GatherLanes, Split, PagedLse, QBF16, H96>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared);
-    kernel<<<dim3(int64_t(params.queries) * params.splits, params.heads / BM), 2 * (BM / 16) * 4 * 32, Shared,
-             params.stream>>>(params.q, static_cast<const F8 *>(params.kv),
+    const dim3 grid = H96 ? dim3(3LL * params.queries)
+                          : dim3(int64_t(params.queries) * params.splits, params.heads / BM);
+    kernel<<<grid, 2 * (BM / 16) * 4 * 32, Shared, params.stream>>>(params.q, static_cast<const F8 *>(params.kv),
                               params.idx, static_cast<cutlass::bfloat16_t *>(params.out),
                               params.maxima, params.lse, params.sink, params.lengths, params.scale,
                               params.os, params.width, params.kvrows, params.heads,
                               params.splits, params.lse_queries);
 }
+
+void launch_h96(const flashmla::sparse_native_fp8::AttentionParams &params) {
+    // On M890P, wider gathers pay off only once random KV reads stream from HBM.
+    constexpr int WideGatherRows = 320 * 1024;
+    if (params.kvrows > WideGatherRows)
+        launch<576, 3, 32, true, 8, false, false, false, true>(params);
+    else
+        launch<576, 3, 32, true, 4, false, false, false, true>(params);
+}
+
 template <int GatherLanes, bool QBF16 = false>
 void launch_h16(const flashmla::sparse_native_fp8::AttentionParams &params) {
     if (params.splits > 1)

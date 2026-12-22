@@ -1925,12 +1925,22 @@ struct DecodePolicy {
     static constexpr int IndexPadding = 4;
 };
 
+// H96 prefill uses the bitmap and compact Q-tail layout, never the decode dispatcher.
+struct H96PrefillPolicy : DecodePolicy {};
+
 template <typename Policy, bool PairedV = false, bool ConsumerPrefetch = false>
 struct Pipeline {
     static_assert(!ConsumerPrefetch || PairedV,
                   "Consumer prefetch requires paired V fragments");
     static constexpr bool AsyncInputStaging = ConsumerPrefetch;
-    static constexpr int IndexPadding = Policy::IndexPadding + (AsyncInputStaging ? 2 : 0);
+    static constexpr bool H96 = std::is_same_v<Policy, H96PrefillPolicy>;
+    static constexpr int QPrefix = H96 ? 14 : 0;
+    static constexpr int QTailOffset = 2170; // Aligned to a 512-byte cube with four padding words.
+    static constexpr int IndexPadding = Policy::IndexPadding + (AsyncInputStaging && !H96 ? 2 : 0);
+    // Rotate H96 KV by one slot so KV(0/1) can be loaded while Q still occupies slot 0.
+    template <int Stages> static __device__ __forceinline__ int kv_slot(int t) {
+        return (t + int(H96)) % Stages;
+    }
 
     // CTA-wide startup rendezvous. Q aliases KV slot 0 when ReuseQ is enabled.
     static constexpr int QueryReleased = 1, InitialKvReady = 2;
@@ -1947,7 +1957,8 @@ struct Pipeline {
     template <int D, int Stages, int BM, int GatherLanes>
     static __device__ __forceinline__ void gather_kv_tile(
         State s, const F8 *kv, int kvrows, int tile, int thread) {
-        static_assert(BM == 16 && (D == 512 || D == 576) && Stages == 2 && GatherLanes > 0);
+        static_assert(H96 ? (BM == 32 && D == 576 && Stages == 3 && (GatherLanes == 4 || GatherLanes == 8))
+                          : (BM == 16 && (D == 512 || D == 576) && Stages == 2 && GatherLanes > 0));
         constexpr int Group = (BM / 16) * 4 * 32;
         static_assert(GatherLanes % 4 == 0 && Group % GatherLanes == 0,
                       "Gather lanes must cover complete 64-byte swizzle atoms");
@@ -1964,7 +1975,7 @@ struct Pipeline {
             const F8 *src = kv + int64_t(valid ? token : 0) * D + col;
             const int offset = int(reinterpret_cast<unsigned char *>(&layout(row + r * Rows, col)) -
                                    reinterpret_cast<unsigned char *>(s.k));
-            F8 *dst = s.k + (tile % Stages) * N * D + offset;
+            F8 *dst = s.k + kv_slot<Stages>(tile) * N * D + offset;
             CUTE_UNROLL
             for (int j = 0; j < (D + Width - 1) / Width; ++j) {
                 if (col + j * Width < D)
@@ -1977,7 +1988,8 @@ struct Pipeline {
 
     template <int D, int Stages, int BM, bool ReuseQ> static constexpr int smem_bytes() {
         return (ReuseQ ? 0 : BM * D) + Stages * N * D + 2 * BM * N +
-            12 * BM * 4 + (2 + IndexPadding) * 4 + 2176 * 4;
+            12 * BM * 4 + (2 + IndexPadding) * 4 +
+            (H96 ? QTailOffset * 4 + BM * (D - QPrefix * 32) : 2176 * 4);
     }
     template <int D, int Stages, int BM, bool ReuseQ> static __device__ State shared_state(char *bytes) {
         constexpr int M = BM;
@@ -2023,7 +2035,7 @@ struct Pipeline {
         auto rk =
             tq.partition_fragment_B(make_tensor(make_smem_ptr(s.k), Shape<_64, _192>{}, GenRowMajor{}));
         const int qt = COOP_UNIF(int(reinterpret_cast<uintptr_t>(s.q) / 16) + wm * 64);
-        auto *tail = reinterpret_cast<F8 *>(s.idx + 2170);
+        auto *tail = reinterpret_cast<F8 *>(s.idx + QTailOffset);
         auto rt = tq.partition_fragment_A(
             make_tensor(make_smem_ptr(s.q), Shape<Int<BM>, _64>{}, GenRowMajor{}));
         const int tailt = COOP_UNIF(int(reinterpret_cast<uintptr_t>(tail) / 16) + wm * 64);
@@ -2053,7 +2065,7 @@ struct Pipeline {
                     }
                 }
                 const auto *src = pool + (long)row * D + col0;
-                auto *dst = s.k + (t % Stages) * N * D;
+                auto *dst = s.k + kv_slot<Stages>(t) * N * D;
                 // Retain the full-head gather's base-address hoist. Reassociating
                 // it with each column changes HGGC's prefetch register schedule.
                 if constexpr (Policy::FullHeadTile)
@@ -2070,6 +2082,10 @@ struct Pipeline {
                             valid);
             }
         };
+        if constexpr (H96) {
+            gather_kv_tile<D, Stages, BM, GatherLanes>(s, kv, kvrows, 0, gt);
+            cp_async_fence();
+        }
         CUTE_UNROLL
         for (int k = 0; k < (Prefix ? Prefix : D / 32); k++)
             COOP_LDM(reinterpret_cast<uint32_t *>(&rq(0, 0, k)),
@@ -2085,10 +2101,11 @@ struct Pipeline {
                     *reinterpret_cast<const uint128_t *>(&fullq(r, c + Prefix * 32));
             }
         }
-        if constexpr (ReuseQ) {
-            producer_sync<G>();
-        }
-        if constexpr (ConsumerPrefetch) {
+        if constexpr (ReuseQ && !H96) producer_sync<G>();
+        if constexpr (H96) {
+            cp_async_wait<0>();
+            __ppu_barrier_sync(InitialKvReady, Threads, 15u);
+        } else if constexpr (ConsumerPrefetch) {
             static_assert(ReuseQ && !Dual && !Fold);
             // Both roles may overwrite Q's shared storage only after every
             // producer has retained its complete Q fragment in registers.
@@ -2132,7 +2149,7 @@ struct Pipeline {
             if constexpr (Policy::SplitQk)
                 clear(scores1);
             const int kt =
-                COOP_UNIF(int(reinterpret_cast<uintptr_t>(s.k + (t % Stages) * N * D) / 16) + wn * 64);
+                COOP_UNIF(int(reinterpret_cast<uintptr_t>(s.k + kv_slot<Stages>(t) * N * D) / 16) + wn * 64);
             auto load = [&](int k) {
                 COOP_LDM(reinterpret_cast<uint32_t *>(&rk(0, 0, k % 6)),
                     kt + (k >> 1) * N * 4 + (k & 1) * 2, 32, 1);
@@ -2217,9 +2234,15 @@ struct Pipeline {
             // For a full H16 tile, unconditional PV rescaling is cheaper than
             // maintaining an atomic change flag and branching in the consumer.
             // Multiplication by one preserves the existing output exactly.
-            if constexpr (!(Policy::FullHeadTile && BM == 16)) {
+            if constexpr (!H96 && !(Policy::FullHeadTile && BM == 16)) {
                 if (gt == 0)
                     s.flag[slot] = 0;
+            }
+            // KV(0/1) are ready at startup. Protect the single pmax buffer
+            // until every producer has read tile 0; later tiles wait on PrefetchedKvReady.
+            if constexpr (H96) {
+                if (t == 1)
+                    producer_sync<G>();
             }
             if ((lane & 3) == 0) {
                 s.pmax[wn * M + r0] = mx0;
@@ -2243,50 +2266,80 @@ struct Pipeline {
             if (wn == 0 && (lane & 3) == 0) {
                 s.alpha[slot * M + r0] = alpha0;
                 s.alpha[slot * M + r1] = alpha1;
-                if constexpr (!(Policy::FullHeadTile && BM == 16)) {
+                if constexpr (!H96 && !(Policy::FullHeadTile && BM == 16)) {
                     if (alpha0 != 1.f || alpha1 != 1.f)
                         atomicOr(s.flag + slot, 1);
                 }
             }
             float sums[2] = {0, 0};
-            auto cp = tq.partition_C(sp);
-            auto pxy = tq.partition_C(make_identity_tensor(Shape<Int<BM>, _64>{}));
-            CUTE_UNROLL
-            for (int e = 0; e < 8; e += 2) {
-                const int which = (e >> 1) & 1;
-                const float bias = LogP - (which ? running_max1 : running_max0);
-                // Center before applying the P scale for fused inputs with
-                // large logits, matching the V3.2 compact kernel.
-                const float a = fused_h8 && !which
-                    ? flashmla_fp8_std::probability_weight<true>(scores(e), scale, running_max0)
-                    : exp2f(fmaf(scores(e), scale, bias));
-                const float b = fused_h8 && !which
-                    ? flashmla_fp8_std::probability_weight<true>(scores(e + 1), scale, running_max0)
-                    : exp2f(fmaf(scores(e + 1), scale, bias));
-                sums[which] += a + b;
-                auto *dst = &cp(e);
-                if constexpr (PairedV)
-                    dst = &sp(get<0>(pxy(e)), PairedVLoad::column(int(get<1>(pxy(e)))));
-                *reinterpret_cast<__nv_fp8x2_storage_t *>(dst) =
-                    flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(a, b));
+            if constexpr (H96) {
+                // The column rotation puts the pair at +8 next to the first pair.
+                const int col = PairedVLoad::column(wn * 16 + (lane & 3) * 2);
+                CUTE_UNROLL
+                for (int j = 0; j < 2; ++j) {
+                    const int e = 2 * j;
+                    const float bias = LogP - (j ? running_max1 : running_max0);
+                    auto probability = [&](int i) {
+                        float x = fmaf(scores(i), scale, bias);
+                        return exp2f(x);
+                    };
+                    const float a = probability(e), b = probability(e + 1);
+                    const float c = probability(e + 4), d = probability(e + 5);
+                    const uint16_t lo = pack_e4m3_pair(make_float2(a, b));
+                    const uint16_t hi = pack_e4m3_pair(make_float2(c, d));
+                    *reinterpret_cast<uint32_t *>(&sp(j ? r1 : r0, col)) = uint32_t(lo) | (uint32_t(hi) << 16);
+                    sums[j] = (a + b) + (c + d);
+                }
+            } else {
+                auto cp = tq.partition_C(sp);
+                auto pxy = tq.partition_C(make_identity_tensor(Shape<Int<BM>, _64>{}));
+                CUTE_UNROLL
+                for (int e = 0; e < 8; e += 2) {
+                    const int which = (e >> 1) & 1;
+                    const float bias = LogP - (which ? running_max1 : running_max0);
+                    // Center before applying the P scale for fused inputs with
+                    // large logits, matching the V3.2 compact kernel.
+                    const float a = fused_h8 && !which
+                        ? flashmla_fp8_std::probability_weight<true>(scores(e), scale, running_max0)
+                        : exp2f(fmaf(scores(e), scale, bias));
+                    const float b = fused_h8 && !which
+                        ? flashmla_fp8_std::probability_weight<true>(scores(e + 1), scale, running_max0)
+                        : exp2f(fmaf(scores(e + 1), scale, bias));
+                    sums[which] += a + b;
+                    auto *dst = &cp(e);
+                    if constexpr (PairedV)
+                        dst = &sp(get<0>(pxy(e)), PairedVLoad::column(int(get<1>(pxy(e)))));
+                    *reinterpret_cast<__nv_fp8x2_storage_t *>(dst) =
+                        flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(a, b));
+                }
+                CUTE_UNROLL
+                for (int delta = 1; delta <= 2; delta *= 2) {
+                    sums[0] += __shfl_xor_sync(0xffffffff, sums[0], delta);
+                    sums[1] += __shfl_xor_sync(0xffffffff, sums[1], delta);
+                }
             }
-            CUTE_UNROLL
-            for (int delta = 1; delta <= 2; delta *= 2) {
-                sums[0] += __shfl_xor_sync(0xffffffff, sums[0], delta);
-                sums[1] += __shfl_xor_sync(0xffffffff, sums[1], delta);
-            }
-            normalizer0 = normalizer0 * alpha0 + sums[0];
-            normalizer1 = normalizer1 * alpha1 + sums[1];
-            // The ready barrier counts every producer and consumer warp. Its completion
-            // already orders the P/alpha stores before PV reads; no local group wait is
-            // needed now that the per-tile denominator reduction is gone.
+            // H96 accumulates lane-local sums; PV need not wait for that update.
+            auto accumulate = [&]() {
+                normalizer0 = normalizer0 * alpha0 + sums[0];
+                normalizer1 = normalizer1 * alpha1 + sums[1];
+            };
+            if constexpr (!H96) accumulate();
             __syncwarp();
             __ppu_barrier_arrive(PReady + slot, Threads, 15u);
+            if constexpr (H96) accumulate();
             if constexpr (!ConsumerPrefetch) {
                 if (t + 1 < tiles) {
                     cp_async_wait<0>();
                     producer_sync<G>();
                 }
+            }
+        }
+        if constexpr (H96) {
+            // The four lanes of each row use identical alpha on every tile.
+            CUTE_UNROLL
+            for (int delta = 1; delta <= 2; delta *= 2) {
+                normalizer0 += __shfl_xor_sync(0xffffffff, normalizer0, delta);
+                normalizer1 += __shfl_xor_sync(0xffffffff, normalizer1, delta);
             }
         }
         // Consumer-prefetch publishes KV through PrefetchedKvReady instead of
@@ -2341,19 +2394,59 @@ struct Pipeline {
             reinterpret_cast<unsigned char *>(&sk(vr, vc)) - reinterpret_cast<unsigned char *>(s.k));
         if constexpr (ConsumerPrefetch) {
             static_assert(PairedV && !Late && Rows == 1);
-            // Slot 1 is disjoint from the Q/slot 0 alias. Start its copy while
-            // the producer loads Q into registers, then publish both KV slots.
+            // KV(1) never aliases Q. Only the two-stage schedule needs a
+            // separate rendezvous before the producer can overwrite slot 0.
             if (tiles > 1) {
                 gather_kv_tile<D, Stages, BM, GatherLanes>(s, kv, kvrows, 1, gt);
                 cp_async_fence();
             }
-            __ppu_barrier_sync(QueryReleased, Threads, 15u);
+            if constexpr (!H96) __ppu_barrier_sync(QueryReleased, Threads, 15u);
             if (tiles > 1)
                 cp_async_wait<0>();
             __ppu_barrier_sync(InitialKvReady, Threads, 15u);
         }
         for (int t = 0; t < tiles; t++) {
             const int slot = t & 1;
+            if constexpr (H96) {
+                // Publish the previous gather, then reuse KV(t-1) for KV(t+2).
+                if (t >= 1 && t + 1 < tiles) {
+                    cp_async_wait<0>();
+                    __ppu_barrier_arrive(PrefetchedKvReady + ((t + 1) & 1), Threads, 15u);
+                }
+                if (t + 2 < tiles) {
+                    if (t > 0) __ppu_barrier_sync(ConsumerGatherReady, G, 15u);
+                    gather_kv_tile<D, Stages, BM, GatherLanes>(s, kv, kvrows, t + 2, gt);
+                    cp_async_fence();
+                }
+            }
+            auto load_v = [&](int k) {
+                if constexpr (PairedV) {
+                    CUTE_UNROLL
+                    for (int n = 0; n < V / (G / (2 * Rows)); n += 2) {
+                        PairedVLoad::load(
+                            reinterpret_cast<uint32_t *>(&rv(0, n, Late ? 0 : k)),
+                            reinterpret_cast<uint32_t *>(&rv(0, n + 1, Late ? 0 : k)),
+                            s.k + kv_slot<Stages>(t) * N * D,
+                            (warp / Rows) * 32 + (n / 2) * (G / Rows), k);
+                    }
+                } else {
+                    CUTE_UNROLL
+                    for (int n = 0; n < V / (G / (2 * Rows)); n++) {
+                        const auto *vp =
+                            reinterpret_cast<const unsigned char *>(s.k + kv_slot<Stages>(t) * N * D) +
+                            n * (G / (2 * Rows)) * N + k * 2048 + voff;
+                        auto *r = reinterpret_cast<uint32_t *>(&rv(0, n, Late ? 0 : k));
+                        r[0] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp));
+                        r[1] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 1024));
+                        r[2] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 8));
+                        r[3] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 1032));
+                    }
+                }
+            };
+            if constexpr (H96) {
+                load_v(0);
+                load_v(1);
+            }
             __ppu_barrier_sync(PReady + slot, Threads, 15u);
             // Consumer-prefetch rescales after the first (zero) accumulator;
             // producer-prefetch retains its existing maximum-change policy.
@@ -2371,28 +2464,7 @@ struct Pipeline {
             const int pt = COOP_UNIF(
                 int(reinterpret_cast<uintptr_t>(s.p + slot * M * N) / 16) + (warp % Rows) * 64);
             auto load = [&](int k) {
-                if constexpr (PairedV) {
-                    CUTE_UNROLL
-                    for (int n = 0; n < V / (G / (2 * Rows)); n += 2) {
-                        PairedVLoad::load(
-                            reinterpret_cast<uint32_t *>(&rv(0, n, Late ? 0 : k)),
-                            reinterpret_cast<uint32_t *>(&rv(0, n + 1, Late ? 0 : k)),
-                            s.k + (t % Stages) * N * D,
-                            (warp / Rows) * 32 + (n / 2) * (G / Rows), k);
-                    }
-                } else {
-                    CUTE_UNROLL
-                    for (int n = 0; n < V / (G / (2 * Rows)); n++) {
-                        const auto *vp =
-                            reinterpret_cast<const unsigned char *>(s.k + (t % Stages) * N * D) +
-                            n * (G / (2 * Rows)) * N + k * 2048 + voff;
-                        auto *r = reinterpret_cast<uint32_t *>(&rv(0, n, Late ? 0 : k));
-                        r[0] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp));
-                        r[1] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 1024));
-                        r[2] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 8));
-                        r[3] = ppu_mat_trans_b8(*reinterpret_cast<const uint32_t *>(vp + 1032));
-                    }
-                }
+                if constexpr (!H96) load_v(k);
                 CUTE_UNROLL
                 for (int m = 0; m < M / (16 * Rows); m++)
                     COOP_LDM(reinterpret_cast<uint32_t *>(&rp(0, m, Late ? 0 : k)),
@@ -2412,7 +2484,11 @@ struct Pipeline {
                 load(0);
                 load(1);
                 __ppu_sched_bound();
-                if constexpr (ConsumerPrefetch) {
+                if constexpr (H96) {
+                    CUTE_UNROLL
+                    for (int k = 0; k < 2; ++k)
+                        gemm(mp, rp(_, _, k), rv(_, _, k), acc);
+                } else if constexpr (ConsumerPrefetch) {
                     constexpr int Fragments = V / (G / (2 * Rows));
                     CUTE_UNROLL
                     for (int n = 0; n < Fragments; ++n) {
@@ -2484,6 +2560,26 @@ struct Pipeline {
                     const int offset = (col / 32) * 256 + row * 32 + col % 32;
                     *reinterpret_cast<uint16_t *>(wv + offset) = pack_e4m3_pair(
                         make_float2(acc(e) * inv_sf, acc(e + 1) * inv_sf));
+                }
+                return;
+            }
+        }
+        if constexpr (H96) {
+            // PairedV rotates columns 0 and 8 into adjacent BF16 pairs.
+            if ((reinterpret_cast<uintptr_t>(out) & 7u) == 0) {
+                CUTE_UNROLL
+                for (int base = 0; base < size(acc); base += 8) {
+                    CUTE_UNROLL
+                    for (int j = 0; j < 2; ++j) {
+                        const int e = base + 2 * j;
+                        const float f = inv[row_group(e)];
+                        auto pair = [&](int i) {
+                            const cutlass::bfloat16_t a(acc(i) * f), b(acc(i + 1) * f);
+                            return uint32_t(a.raw()) | (uint32_t(b.raw()) << 16);
+                        };
+                        const int col = PairedVLoad::column(int(get<1>(xy(e))));
+                        *reinterpret_cast<uint2 *>(out + get<0>(xy(e)) * V + col) = make_uint2(pair(e), pair(e + 4));
+                    }
                 }
                 return;
             }
